@@ -101,6 +101,8 @@ xrdp_SOURCES = \
   xrdp_types.h \
   xrdp_egfx.c \
   xrdp_egfx.h \
+  xrdp_egfx_order.c \
+  xrdp_egfx_order.h \
   xrdp_wm.c \
   xrdp_main_utils.c \
   xrdp_tconfig.c \

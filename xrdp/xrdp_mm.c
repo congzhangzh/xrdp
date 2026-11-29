@@ -35,6 +35,7 @@
 #include "xrdp_encoder.h"
 #include "xrdp_sockets.h"
 #include "xrdp_egfx.h"
+#include "xrdp_egfx_order.h"
 #include "libxrdp.h"
 #include "xrdp_channel.h"
 #include <limits.h>
@@ -1465,10 +1466,20 @@ xrdp_mm_egfx_caps_advertise(void *user, int caps_count,
 
     int best_index = -1;
     struct xrdp_tconfig_gfx_codec_order *co = &self->wm->gfx_config->codec;
+    struct xrdp_tconfig_gfx_codec_order client_order;
     char cobuff[64];
+    int own_order;
 
     LOG(LOG_LEVEL_INFO, "Codec search order is %s",
         tconfig_codec_order_to_str(co, cobuff, sizeof(cobuff)));
+    /* the client's own order, among gfx.toml's codecs (versions as sent,
+     * not the sorted copy) */
+    own_order = xrdp_egfx_client_codec_order(versions, flagss, caps_count,
+                co, &client_order);
+    LOG(LOG_LEVEL_INFO, "Codec order for this client is %s (%s)",
+        tconfig_codec_order_to_str(&client_order, cobuff, sizeof(cobuff)),
+        own_order ? "the client's own" : "the client has none, gfx.toml's");
+    co = &client_order;
     for (index = 0 ; index < co->codec_count ; ++index)
     {
 #if defined(XRDP_AV2)

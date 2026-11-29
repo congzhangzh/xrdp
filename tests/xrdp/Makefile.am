@@ -49,6 +49,7 @@ test_xrdp_SOURCES = \
     test_xrdp_main.c \
     test_login.c \
     test_xrdp_egfx.c \
+    test_xrdp_egfx_order.c \
     test_xrdp_keymap.c \
     test_xrdp_region.c \
     test_tconfig.c \
@@ -73,6 +74,7 @@ test_xrdp_LDADD = \
     $(top_builddir)/xrdp/xrdp_wm.o \
     $(top_builddir)/xrdp/xrdp_font.o \
     $(top_builddir)/xrdp/xrdp_egfx.o \
+    $(top_builddir)/xrdp/xrdp_egfx_order.o \
     $(top_builddir)/xrdp/xrdp_cache.o \
     $(top_builddir)/xrdp/xrdp_region.o \
     $(top_builddir)/xrdp/xrdp_listen.o \
