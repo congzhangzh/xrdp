@@ -259,6 +259,7 @@ start_chansrv(const struct login_info *login_info,
 
         LOG_DEVEL_LEAKING_FDS("chansrv", 3, -1);
 
+#ifdef XRDP_WLUP_KWIN
         if (closure != NULL)
         {
             int fd = *(const int *)closure;
@@ -272,6 +273,7 @@ start_chansrv(const struct login_info *login_info,
                 _exit(1);
             }
         }
+#endif
 
         /* executing chansrv */
         g_execvp_list(exe_path, chansrv_params);
