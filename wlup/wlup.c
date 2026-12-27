@@ -347,6 +347,10 @@ lib_mod_event(struct wlup *v, int msg, long param1, long param2,
             error = paint_region(v, (param1 >> 16) & 0xffff, param1 & 0xffff,
                                  (param2 >> 16) & 0xffff, param2 & 0xffff);
             wlup_end_update(v);
+            if (error == 0)
+            {
+                error = wlup_gfx_poll(v);
+            }
             break;
         default:
             if (msg >= WM_MOUSEMOVE && msg <= WM_BUTTON9DOWN &&
@@ -548,14 +552,9 @@ check_wait_objs(struct wlup *v)
     {
         return 1;
     }
-    /* With the H.264 encoder, sends the damage if the last frame has
-     * been acknowledged, or its ack has timed out */
-    if (wlup_gfx_poll(v) != 0)
-    {
-        return 1;
-    }
+    /* Include damage released by the backend before going back to sleep. */
     frames_wanted(v);
-    return 0;
+    return wlup_gfx_poll(v);
 }
 
 /******************************************************************************/
@@ -589,8 +588,8 @@ lib_mod_frame_ack(struct wlup *v, int flags, int frame_id)
         /* INT_MAX when xrdp has no encoder: every frame is done */
         v->bitmap_frame_acked = MIN(frame_id, v->bitmap_frame_id);
     }
-    wlup_gfx_frame_ack(v, frame_id);
     frames_wanted(v);
+    wlup_gfx_frame_ack(v, frame_id);
     return 0;
 }
 
@@ -608,8 +607,8 @@ lib_mod_suppress_output(struct wlup *v, int suppress,
         wlup_begin_update(v);
         paint_region(v, 0, 0, v->buffer_width, v->buffer_height);
         wlup_end_update(v);
-        wlup_gfx_poll(v);
         frames_wanted(v);
+        wlup_gfx_poll(v);
     }
     return 0;
 }

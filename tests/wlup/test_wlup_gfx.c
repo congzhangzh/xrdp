@@ -24,7 +24,9 @@
 #include <sys/mman.h>
 
 #include "os_calls.h"
+#include "wlup_backend.h"
 #include "wlup_gfx.h"
+#include "xrdp_constants.h"
 
 #include "test_wlup.h"
 
@@ -218,6 +220,49 @@ START_TEST(test_gfx_waits_for_desktop_copy)
     v->awaiting_picture = 0;
     v->mod_server_monitor_full_invalidate(v, 64, 48);
     ck_assert_int_eq(frames_sent, 2);
+}
+END_TEST
+
+/* Simulate a backend releasing a held rectangle when the queue drains. */
+static void
+release_damage(struct wlup *w)
+{
+    wlup_begin_update(w);
+    wlup_paint_region(w, 0, 0, 10, 10);
+    wlup_end_update(w);
+}
+
+START_TEST(test_gfx_release_damage)
+{
+    const struct wlup_backend_ops *saved = v->ops;
+    struct wlup_backend_ops ops = *saved;
+
+    ops.frames_wanted = release_damage;
+    v->ops = &ops;
+    if (_i == 0)
+    {
+        ck_assert_int_eq(v->mod_check_wait_objs(v), 0);
+    }
+    else if (_i == 1)
+    {
+        ck_assert_int_eq(v->mod_frame_ack(v, 0, INT_MAX), 0);
+    }
+    else
+    {
+        v->mod_suppress_output(v, 1, 0, 0, 0, 0);
+        v->mod_suppress_output(v, 0, 0, 0, 64, 48);
+    }
+    v->ops = saved;
+    ck_assert_int_eq(frames_sent, 1);
+    ck_assert_int_eq(v->gfx_num_damage, 0);
+}
+END_TEST
+
+START_TEST(test_gfx_invalidate)
+{
+    ck_assert_int_eq(v->mod_event(v, WM_INVALIDATE, 0, (64 << 16) | 48, 0, 0), 0);
+    ck_assert_int_eq(frames_sent, 1);
+    ck_assert_int_eq(v->gfx_num_damage, 0);
 }
 END_TEST
 
@@ -432,6 +477,8 @@ make_suite_wlup_gfx(void)
     tcase_add_test(tc, test_nothing_to_send);
     tcase_add_test(tc, test_gfx_suppressed_ack);
     tcase_add_test(tc, test_gfx_waits_for_desktop_copy);
+    tcase_add_loop_test(tc, test_gfx_release_damage, 0, 3);
+    tcase_add_test(tc, test_gfx_invalidate);
     tcase_add_test(tc, test_lost_ack);
     tcase_add_test(tc, test_no_timeout_when_acked);
     tcase_add_test(tc, test_ack_beyond_last_frame);
