@@ -401,6 +401,11 @@ on_process(void *data)
         {
             copy_region(v, src, stride, 0, 0, c->width, c->height);
             v->awaiting_picture = 0;
+            /* Resume will repaint the entire copy if output is suppressed. */
+            if (v->suppress_output)
+            {
+                v->need_full_paint = 0;
+            }
             full = 1;
         }
         else

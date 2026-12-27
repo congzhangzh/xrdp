@@ -228,6 +228,24 @@ START_TEST(test_wait_for_first_picture)
     ck_assert_int_eq(v->need_full_paint, 1);
     ck_assert_int_eq(wlup_can_paint(v), 0);
 
+    /* Resume owns the repaint if the first picture arrived while hidden. */
+    v->mod_suppress_output(v, 1, 0, 0, 0, 0);
+    pixels[0] = 'B';
+    pending = &pb;
+    on_process(&c);
+    ck_assert_int_eq(v->pixels[0], 'B');
+    ck_assert_int_eq(server.paints, 1);
+    v->mod_suppress_output(v, 0, 0, 0, 64, 48);
+    ck_assert_int_eq(server.paints, 2);
+    v->mod_frame_ack(v, 0, v->bitmap_frame_id);
+    chunk.flags = SPA_CHUNK_FLAG_CORRUPTED;
+    pixels[0] = 'A';
+    pending = &pb;
+    on_process(&c);
+    ck_assert_int_eq(v->pixels[0], 'B');
+    ck_assert_int_eq(server.paints, 2);
+    ck_assert_int_eq(c.num_held, 0);
+
     /* The size property is optional in the SPA parser. A new format
      * without it must not inherit the previous dimensions. */
     info.size.width = info.size.height = 0;
