@@ -188,6 +188,39 @@ START_TEST(test_nothing_to_send)
 END_TEST
 
 /******************************************************************************/
+START_TEST(test_gfx_suppressed_ack)
+{
+    int timeout = -1;
+    wlup_gfx_add_damage(v, 0, 0, 10, 10);
+    ck_assert_int_eq(wlup_gfx_poll(v), 0);
+    ck_assert_int_eq(frames_sent, 1);
+    wlup_gfx_add_damage(v, 12, 12, 10, 10);
+    v->mod_suppress_output(v, 1, 0, 0, 0, 0);
+    wlup_gfx_get_timeout(v, &timeout);
+    ck_assert_int_eq(timeout, -1);
+    wlup_gfx_frame_ack(v, v->gfx_frame_id);
+    ck_assert_int_eq(frames_sent, 1);
+    v->mod_suppress_output(v, 0, 0, 0, 64, 48);
+    ck_assert_int_eq(frames_sent, 2);
+    ck_assert_int_eq(v->gfx_num_damage, 0);
+}
+END_TEST
+
+START_TEST(test_gfx_waits_for_desktop_copy)
+{
+    use_two_monitors(32);
+    v->awaiting_picture = 1;
+    wlup_gfx_add_damage(v, 0, 0, 64, 48);
+    ck_assert_int_eq(wlup_gfx_poll(v), 0);
+    ck_assert_int_eq(frames_sent, 0);
+    v->mod_server_monitor_full_invalidate(v, 64, 48);
+    ck_assert_int_eq(frames_sent, 0);
+    v->awaiting_picture = 0;
+    v->mod_server_monitor_full_invalidate(v, 64, 48);
+    ck_assert_int_eq(frames_sent, 2);
+}
+END_TEST
+
 /* A frame whose ack never comes does not stop the frames for good */
 START_TEST(test_lost_ack)
 {
@@ -397,6 +430,8 @@ make_suite_wlup_gfx(void)
     tcase_add_test(tc, test_damage_kept_then_merged);
     tcase_add_test(tc, test_frames_wait_for_ack);
     tcase_add_test(tc, test_nothing_to_send);
+    tcase_add_test(tc, test_gfx_suppressed_ack);
+    tcase_add_test(tc, test_gfx_waits_for_desktop_copy);
     tcase_add_test(tc, test_lost_ack);
     tcase_add_test(tc, test_no_timeout_when_acked);
     tcase_add_test(tc, test_ack_beyond_last_frame);

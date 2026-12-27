@@ -203,11 +203,19 @@ struct wlup
     int buffer_width;
     int buffer_height;
     int need_full_paint;
+    int awaiting_picture; /* PipeWire: no complete desktop copy yet */
     /* damage of the last frame, painted by wlup_paint_damage() */
     short damage[WLUP_MAX_DAMAGE * 4]; /* x, y, cx, cy per rect */
     int num_damage;
     int damage_overflow;
 };
+
+/* Direct and deferred paints share the same readiness check. */
+static inline int
+wlup_can_paint(const struct wlup *v)
+{
+    return v->pixels != NULL && !v->awaiting_picture && !v->suppress_output;
+}
 
 /* A frame waiting longer than this for its ack is taken as lost */
 #define WLUP_ACK_TIMEOUT_MS 2000

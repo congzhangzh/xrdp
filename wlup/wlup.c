@@ -163,7 +163,8 @@ paint_region(struct wlup *v, int x, int y, int cx, int cy)
     int right;
     int bottom;
 
-    if (v->pixels == NULL || v->suppress_output)
+    /* Invalidate, resume and encoder reset also paint here. */
+    if (!wlup_can_paint(v))
     {
         return 0;
     }

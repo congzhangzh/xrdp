@@ -51,7 +51,17 @@ queue_buffer(struct pw_stream *stream, struct pw_buffer *pb)
 
 #define pw_stream_dequeue_buffer dequeue_buffer
 #define pw_stream_queue_buffer queue_buffer
+/* No real stream to negotiate buffers with in the test. */
+static int
+update_params(struct pw_stream *stream, const struct spa_pod **params,
+              uint32_t count)
+{
+    return 0;
+}
+
+#define pw_stream_update_params update_params
 #include "backends/pipewire/capture.c"
+#undef pw_stream_update_params
 #undef pw_stream_queue_buffer
 #undef pw_stream_dequeue_buffer
 
@@ -148,6 +158,89 @@ START_TEST(test_cursor_only_buffer)
 END_TEST
 
 /******************************************************************************/
+START_TEST(test_wait_for_first_picture)
+{
+    struct wlup *v = mock_module_create(64, 48);
+    struct wlup_pwc c = {.v = v, .who = "test"};
+    uint64_t storage[128];
+    struct spa_pod_builder b = SPA_POD_BUILDER_INIT(storage, sizeof(storage));
+    struct spa_video_info_raw info =
+    {
+        .format = SPA_VIDEO_FORMAT_BGRx, .size = {64, 48}
+    };
+    const struct spa_pod *format =
+        spa_format_video_raw_build(&b, SPA_PARAM_Format, &info);
+    uint8_t pixels[64 * 48 * 4] = {0};
+    struct spa_chunk chunk = {.size = sizeof(pixels), .stride = 64 * 4};
+    struct spa_data plane =
+    {
+        .type = SPA_DATA_MemPtr, .maxsize = sizeof(pixels),
+        .data = pixels, .chunk = &chunk
+    };
+    struct spa_buffer buf = {.n_datas = 1, .datas = &plane};
+    struct pw_buffer pb = {.buffer = &buf};
+
+    /* Let the stream allocate its own mapping instead of the mock backend. */
+    ck_assert_ptr_null(v->pixels);
+    ck_assert_ptr_nonnull(format);
+    on_param_changed(&c, SPA_PARAM_Format, format);
+    ck_assert_ptr_nonnull(v->pixels);
+    chunk.flags = SPA_CHUNK_FLAG_CORRUPTED;
+    pixels[0] = 'A';
+    pending = &pb;
+    on_process(&c);
+    ck_assert_ptr_null(pending);
+    ck_assert_ptr_null(in_flight);
+    ck_assert_int_eq(v->need_full_paint, 1);
+    ck_assert_int_eq(server.paints, 0);
+    ck_assert_int_eq(v->pixels[0], 0);
+
+    /* A valid black frame must replace even the last pixel. */
+    v->pixels[sizeof(pixels) - 1] = 'Z';
+    pixels[0] = 0;
+    chunk.flags = 0;
+    pending = &pb;
+    on_process(&c);
+    ck_assert_ptr_null(pending);
+    ck_assert_ptr_null(in_flight);
+    ck_assert_int_eq(v->need_full_paint, 0);
+    ck_assert_int_eq(server.paints, 1);
+    ck_assert_int_eq(server.last_paint_cx, 64);
+    ck_assert_int_eq(server.last_paint_cy, 48);
+    ck_assert_int_eq(v->pixels[sizeof(pixels) - 1], 0);
+
+    /* A format withdrawal must invalidate a live mapping and all damage. */
+    c.num_held = c.held_box = 1;
+    v->gfx_num_damage = v->gfx_damage_overflow = 1;
+    on_param_changed(&c, SPA_PARAM_Format, NULL);
+    ck_assert_ptr_null(v->pixels);
+    ck_assert_int_eq(v->pixels_size, 0);
+    ck_assert_int_eq(v->buffer_width, 0);
+    ck_assert_int_eq(v->buffer_height, 0);
+    ck_assert_int_eq(c.width, 0);
+    ck_assert_int_eq(c.height, 0);
+    ck_assert_int_eq(c.num_held, 0);
+    ck_assert_int_eq(c.held_box, 0);
+    ck_assert_int_eq(v->gfx_num_damage, 0);
+    ck_assert_int_eq(v->gfx_damage_overflow, 0);
+    on_param_changed(&c, SPA_PARAM_Format, format);
+    ck_assert_ptr_nonnull(v->pixels);
+    ck_assert_int_eq(v->need_full_paint, 1);
+    ck_assert_int_eq(wlup_can_paint(v), 0);
+
+    /* The size property is optional in the SPA parser. A new format
+     * without it must not inherit the previous dimensions. */
+    info.size.width = info.size.height = 0;
+    format = spa_format_video_raw_build(&b, SPA_PARAM_Format, &info);
+    ck_assert_ptr_nonnull(format);
+    on_param_changed(&c, SPA_PARAM_Format, format);
+    ck_assert_ptr_null(v->pixels);
+    ck_assert_int_eq(v->need_full_paint, 1);
+    mock_module_destroy(v);
+}
+END_TEST
+
+/******************************************************************************/
 Suite *
 make_suite_wlup_pipewire(void)
 {
@@ -155,6 +248,7 @@ make_suite_wlup_pipewire(void)
     TCase *tc = tcase_create("with and without header and damage metadata");
 
     tcase_add_loop_test(tc, test_cursor_only_buffer, 0, 4);
+    tcase_add_test(tc, test_wait_for_first_picture);
     suite_add_tcase(s, tc);
     return s;
 }
