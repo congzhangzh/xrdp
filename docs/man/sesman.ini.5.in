@@ -247,13 +247,19 @@ as actual display sizes can change dynamically.
 
 .TP
 \fBStartupWaitTime\fR=\fInumber\fR
-Milliseconds to wait to ensure the session has started. The default is 1500
-milli-seconds.
+Startup wait in milliseconds (1 to 15000, default 1500).
 .IP
-Making this larger does not increase the session startup time, but
-will increase the time for the first connection to a session.
-The value can be set to zero. If this is done, sessions which fail
-early will not be reported to the user.
+For a new KDE session built with the KWin backend, the wait starts after
+the Wayland socket appears. The session is released once the channel
+server is listening, PipeWire has answered a sync request and Wayland
+still reports an output. Startup fails if the timeout expires first.
+Allow enough time for a cold start. A larger timeout does not delay a
+session that is ready. This check does not wait for a desktop frame.
+The KDE readiness probe requires a non-root session user, even when
+root login is allowed for other session types.
+.IP
+For other sessions this is an observation interval for early failures.
+Increasing it delays the first connection.
 
 .SH "SECURITY"
 Following parameters can be used in the \fB[Security]\fR section.

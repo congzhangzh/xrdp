@@ -49,3 +49,11 @@ xrdp_sesexec_LDADD = \
   $(top_builddir)/libipm/libipm.la \
   $(top_builddir)/common/libcommon.la \
   $(SESEXEC_EXTRA_LIBS)
+
+if XRDP_WLUP_KWIN
+AM_CPPFLAGS += -DXRDP_WLUP_KWIN
+pkglibexec_PROGRAMS += xrdp-kwin-ready
+xrdp_kwin_ready_SOURCES = kwin-ready.c
+xrdp_kwin_ready_CFLAGS = $(AM_CFLAGS) $(WAYLAND_CLIENT_CFLAGS) $(WLUP_KWIN_CFLAGS)
+xrdp_kwin_ready_LDADD = $(WAYLAND_CLIENT_LIBS) $(WLUP_KWIN_LIBS)
+endif

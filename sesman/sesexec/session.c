@@ -36,6 +36,10 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#ifdef XRDP_WLUP_KWIN
+#include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -219,7 +223,7 @@ wayland_display_label(const struct session_data *sd, int pid,
 static void
 start_chansrv(const struct login_info *login_info,
               const struct session_data *sd,
-              void *closure /* unused */)
+              void *closure)
 {
     struct list *chansrv_params = list_create();
     const char *exe_path = XRDP_SBIN_PATH "/xrdp-chansrv";
@@ -254,6 +258,22 @@ start_chansrv(const struct login_info *login_info,
         }
 
         LOG_DEVEL_LEAKING_FDS("chansrv", 3, -1);
+
+#ifdef XRDP_WLUP_KWIN
+        if (closure != NULL)
+        {
+            int fd = *(const int *)closure;
+            char text[32];
+
+            g_snprintf(text, sizeof(text), "%d", fd);
+            if (fd < 3 || !list_add_strdup(chansrv_params, "--ready-fd") ||
+                    !list_add_strdup(chansrv_params, text) ||
+                    fcntl(fd, F_SETFD, 0) < 0)
+            {
+                _exit(1);
+            }
+        }
+#endif
 
         /* executing chansrv */
         g_execvp_list(exe_path, chansrv_params);
@@ -1075,6 +1095,242 @@ session_start_gnome_wait(struct login_info *login_info,
     return E_SCP_SCREATE_OK;
 }
 
+#ifdef XRDP_WLUP_KWIN
+static int
+cleanup_sockets(struct session_data *sd);
+
+static void
+process_child_exit(struct session_data *sd, int pid,
+                   const struct proc_exit_status *e);
+
+/* Load the Wayland and PipeWire libraries only in a separate
+ * process running as the session user. */
+static void
+start_kwin_probe(const struct login_info *login_info,
+                 const struct session_data *sd, void *closure)
+{
+    env_set_user(login_info->uid, g_cfg->env_names, g_cfg->env_values);
+    /* Keep launch errors distinct from the helper's protocol errors. */
+    if (geteuid() != login_info->uid || geteuid() == 0)
+    {
+        _exit(20);
+    }
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL, 0UL, 0UL, 0UL) != 0)
+    {
+        _exit(21);
+    }
+    if (getppid() != *(const int *)closure)
+    {
+        _exit(22);
+    }
+    execl(XRDP_LIBEXEC_PATH "/xrdp-kwin-ready", "xrdp-kwin-ready",
+          sd->runtime_dir, sd->wayland_socket, (char *)NULL);
+    _exit(errno == ENOENT ? 23 : (errno == EACCES ? 24 : 25));
+}
+
+/* Only signal our own children. Bound the time spent waiting for
+ * them after a failed start. */
+static void
+abort_kwin_start(struct session_data *sd, int probe)
+{
+    unsigned int start = g_get_elapsed_ms();
+    int escalated = 0;
+    int wait_error = 0;
+
+    if (probe > 0)
+    {
+        kill(probe, SIGKILL);
+    }
+    if (sd->chansrv > 0)
+    {
+        g_sigterm(sd->chansrv);
+    }
+    session_send_term(sd, 0);
+    for (;;)
+    {
+        struct proc_exit_status status;
+        int pid;
+        unsigned int elapsed;
+
+        g_reset_wait_obj(g_sigchld_event);
+        while ((pid = g_waitchild(&status)) > 0)
+        {
+            if (pid == probe)
+            {
+                probe = -1;
+            }
+            else
+            {
+                process_child_exit(sd, pid, &status);
+            }
+        }
+        if (probe <= 0 && !session_active(sd))
+        {
+            return;
+        }
+        if (pid < 0 && errno == ECHILD)
+        {
+            /* No children left. Do not signal stale PIDs. */
+            break;
+        }
+        elapsed = g_get_elapsed_ms() - start;
+        if (!escalated && (elapsed >= 2000 || wait_error))
+        {
+            if (sd->chansrv > 0)
+            {
+                kill(sd->chansrv, SIGKILL);
+            }
+            if (sd->win_mgr > 0)
+            {
+                kill(sd->win_mgr, SIGKILL);
+            }
+            escalated = 1;
+            continue;
+        }
+        if (elapsed >= 3000 || wait_error)
+        {
+            break;
+        }
+        wait_error = g_obj_wait(&g_sigchld_event, 1, NULL, 0,
+                                (escalated ? 3000 : 2000) - elapsed);
+    }
+    LOG(LOG_LEVEL_ERROR, "KDE startup cleanup incomplete");
+}
+
+/* Have chansrv report readiness once. A test connection would
+ * consume the listener intended for xrdp. */
+static int
+start_kwin_channels(const struct login_info *login_info,
+                    struct session_data *sd)
+{
+    unsigned int start = g_get_elapsed_ms();
+    unsigned int limit = g_cfg->sess.startup_wait_time;
+    int parent = g_getpid();
+    int report[2];
+    int probe = -1;
+    int have_channels = 0;
+    int protocols_ready = 0;
+    const char *reason = "channel pipe";
+
+    if (pipe2(report, O_CLOEXEC | O_NONBLOCK) != 0)
+    {
+        goto fail;
+    }
+    /* g_obj_wait uses the low 16 bits for read descriptors. */
+    if (report[0] < 3 || report[0] > 0xffff || report[1] < 3)
+    {
+        close(report[1]);
+        goto fail_pipe;
+    }
+    sd->chansrv = fork_child(start_chansrv, login_info, sd, -1, &report[1]);
+    close(report[1]);
+    if (sd->chansrv <= 0)
+    {
+        reason = "channel start";
+        goto fail_pipe;
+    }
+    probe = fork_child(start_kwin_probe, login_info, sd, -1, &parent);
+    if (probe <= 0)
+    {
+        reason = "probe start";
+        goto fail_pipe;
+    }
+    for (;;)
+    {
+        struct proc_exit_status status;
+        int pid;
+        unsigned int elapsed;
+        tintptr events[] = {g_term_event, g_sigchld_event, report[0]};
+
+        if (g_is_wait_obj_set(g_term_event))
+        {
+            reason = "cancelled";
+            break;
+        }
+        /* Handle failures before readiness if both arrive together.
+         * This is the only thread reaping children. */
+        g_reset_wait_obj(g_sigchld_event);
+        while ((pid = g_waitchild(&status)) > 0)
+        {
+            if (pid == probe)
+            {
+                probe = -1;
+                if (status.reason != E_PXR_STATUS_CODE || status.val != 0)
+                {
+                    LOG(LOG_LEVEL_ERROR, "KDE readiness probe failed (%d)",
+                        status.val);
+                    reason = "protocol probe";
+                    goto fail_pipe;
+                }
+                protocols_ready = 1;
+            }
+            else
+            {
+                process_child_exit(sd, pid, &status);
+            }
+        }
+        if (pid < 0 && errno == ECHILD)
+        {
+            /* No children left. Do not signal stale PIDs. */
+            close(report[0]);
+            LOG(LOG_LEVEL_ERROR, "KDE startup lost all children");
+            return 1;
+        }
+        if (pid < 0 || sd->win_mgr <= 0 || sd->chansrv <= 0)
+        {
+            reason = "child exited";
+            break;
+        }
+        if (!have_channels)
+        {
+            char byte = 0;
+            ssize_t n = read(report[0], &byte, 1);
+            if (n == 1 && byte == 'R')
+            {
+                have_channels = 1;
+            }
+            else if (n >= 0 || (errno != EAGAIN && errno != EINTR))
+            {
+                reason = "channel listener";
+                break;
+            }
+        }
+        elapsed = g_get_elapsed_ms() - start;
+        if (elapsed >= limit)
+        {
+            reason = "timeout";
+            break;
+        }
+        if (have_channels && protocols_ready)
+        {
+            /* Prefer events that arrived during the read. */
+            if (g_is_wait_obj_set(g_term_event) ||
+                    g_is_wait_obj_set(g_sigchld_event))
+            {
+                continue;
+            }
+            close(report[0]);
+            LOG(LOG_LEVEL_INFO, "KDE ready after %u ms "
+                "(Wayland, PipeWire, chansrv)", elapsed);
+            return 0;
+        }
+        if (g_obj_wait(events, have_channels ? 2 : 3, NULL, 0, limit - elapsed))
+        {
+            reason = "wait error";
+            break;
+        }
+    }
+
+fail_pipe:
+    close(report[0]);
+fail:
+    LOG(LOG_LEVEL_ERROR, "KDE startup failed (%s, channels %d, protocols %d)",
+        reason, have_channels, protocols_ready);
+    abort_kwin_start(sd, probe);
+    return 1;
+}
+#endif
+
 /******************************************************************************/
 /**
  * Starts a Wayland session
@@ -1093,6 +1349,16 @@ session_start_wayland(struct login_info *login_info,
     int pid;
     int len;
     int rv;
+
+#ifdef XRDP_WLUP_KWIN
+    /* The protocol probe must never run as root. Reject this case
+     * before creating a compositor or a login record. */
+    if (sd->params.type == SCP_SESSION_TYPE_KDE && login_info->uid == 0)
+    {
+        LOG(LOG_LEVEL_ERROR, "KDE readiness requires an unprivileged user");
+        return status;
+    }
+#endif
 
     /* The compositor child reports its XDG_RUNTIME_DIR, which comes from
      * the PAM environment, over a pipe */
@@ -1152,9 +1418,31 @@ session_start_wayland(struct login_info *login_info,
      * the clipboard */
     LOG(LOG_LEVEL_INFO, "Starting the xrdp channel server for %s",
         sd->display);
-    sd->chansrv = fork_child(start_chansrv, login_info, sd, -1, NULL);
+#ifdef XRDP_WLUP_KWIN
+    if (sd->params.type == SCP_SESSION_TYPE_KDE)
+    {
+        rv = start_kwin_channels(login_info, sd);
+        if (rv != 0 && session_active(sd))
+        {
+            /* The bounded wait ended before all children were reaped.
+             * Account for the failed session before its data is freed.
+             * A reaped window manager already has a logout record. */
+            if (sd->win_mgr > 0)
+            {
+                const struct proc_exit_status unknown = {E_PXR_UNEXPECTED, 0};
 
-    if (process_startup_wait_time(sd) == 0)
+                utmp_logout(sd->win_mgr, sd->display, &unknown);
+            }
+            cleanup_sockets(sd);
+        }
+    }
+    else
+#endif
+    {
+        sd->chansrv = fork_child(start_chansrv, login_info, sd, -1, NULL);
+        rv = process_startup_wait_time(sd);
+    }
+    if (rv == 0)
     {
         LOG(LOG_LEVEL_INFO,
             "Session in progress on display %s. Waiting until the "
@@ -1598,7 +1886,12 @@ session_process_sigchld_event(struct session_data *sd)
     // Check for any finished children
     while ((pid = g_waitchild(&e)) > 0)
     {
-        process_child_exit(sd, pid, &e);
+        /* A child can outlive the session data after a failed start.
+         * Reap it even in that case. */
+        if (sd != NULL)
+        {
+            process_child_exit(sd, pid, &e);
+        }
     }
 }
 

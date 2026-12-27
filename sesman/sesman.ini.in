@@ -134,6 +134,8 @@ Policy=Default
 
 ;; Startup wait time
 ; Milliseconds to wait to ensure the session has started
+; For new KWin sessions this is a readiness timeout after the Wayland
+; socket appears. A timeout fails startup. Allow for cold starts.
 StartupWaitTime=1500
 
 [Logging]

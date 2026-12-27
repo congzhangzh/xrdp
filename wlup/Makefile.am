@@ -76,7 +76,9 @@ endif
 CLEANFILES = $(PROTOCOL_H_FILES) $(PROTOCOL_C_FILES) \
   $(KWIN_PROTOCOLS:=-client-protocol.h) $(KWIN_PROTOCOLS:=-protocol.c)
 
-EXTRA_DIST = $(PROTOCOLS:%=protocols/%.xml)
+EXTRA_DIST = $(PROTOCOLS:%=protocols/%.xml) \
+  test/kde/test-kwin-ready.py \
+  test/kde/test-chansrv-ready.py
 
 %-client-protocol.h: $(srcdir)/protocols/%.xml
 	$(WAYLAND_SCANNER) client-header $< $@
