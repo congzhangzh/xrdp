@@ -89,5 +89,9 @@ Suite *
 make_suite_wlup_gfx(void);
 Suite *
 make_suite_wlup_clip(void);
+#if defined(XRDP_WLUP_KWIN) || defined(XRDP_WLUP_MUTTER)
+Suite *
+make_suite_wlup_pipewire(void);
+#endif
 
 #endif

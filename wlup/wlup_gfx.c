@@ -514,7 +514,7 @@ send_frame(struct wlup *v)
 int
 wlup_gfx_poll(struct wlup *v)
 {
-    if (!v->gfx_h264 || v->gfx_num_damage == 0 || v->pixels == NULL)
+    if (!v->gfx_h264 || v->gfx_num_damage == 0 || !wlup_can_paint(v))
     {
         return 0;
     }
@@ -561,7 +561,7 @@ wlup_gfx_get_timeout(struct wlup *v, int *timeout)
 {
     int left;
 
-    if (!v->gfx_h264 || v->gfx_num_damage == 0 ||
+    if (!v->gfx_h264 || v->gfx_num_damage == 0 || !wlup_can_paint(v) ||
             v->gfx_frame_acked >= v->gfx_frame_id)
     {
         return;
