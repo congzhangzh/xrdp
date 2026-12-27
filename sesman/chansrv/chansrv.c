@@ -1719,7 +1719,13 @@ report_listener(int error)
     }
     close(g_ready_fd);
     g_ready_fd = -1;
-    return n != 1;
+    if (n != 1)
+    {
+        /* The main loop waits for termination before it joins this thread. */
+        g_set_wait_obj(g_term_event);
+        return 1;
+    }
+    return 0;
 }
 #endif
 

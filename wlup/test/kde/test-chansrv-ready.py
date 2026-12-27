@@ -27,7 +27,10 @@ def run(exe, case, directory):
         (directory / "xrdpapi_kde-12346").mkdir()
     with ExitStack() as stack:
         read, write = os.pipe2(os.O_CLOEXEC | (0 if case == "blocking" else os.O_NONBLOCK))
-        stack.callback(os.close, read)
+        if case == "closed":
+            os.close(read)
+        else:
+            stack.callback(os.close, read)
         try:
             fd = read if case == "reader" else write
             if case == "nonpipe":
@@ -43,6 +46,10 @@ def run(exe, case, directory):
         finally:
             os.close(write)
         try:
+            if case == "closed":
+                # sesexec went away before the notification could be written.
+                check(child.wait(3) == 0)
+                return
             if case in ("channels", "no-api"):
                 check(select.select([read], [], [], 6)[0] and os.read(read, 16) == b"R")
                 display = env["WAYLAND_DISPLAY"]
@@ -74,6 +81,7 @@ def main():
                  "suffix", "standard", "overflow"):
         run(sys.argv[1], case, directory)
     print("OK rejected", flush=True)
+    run(sys.argv[1], "closed", directory)
     run(sys.argv[1], "channels", directory)
     run(sys.argv[1], "no-api", directory)
     print("OK channels", flush=True)
