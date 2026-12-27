@@ -134,6 +134,14 @@ AM_CONDITIONAL(XRDP_WLUP_MUTTER, [test x$enable_wlup_mutter = xyes])
 AC_ARG_ENABLE(wlup-kwin, AS_HELP_STRING([--enable-wlup-kwin],
               [Build the KDE Plasma (KWin) backend of the wlup module (default: no)]),
               [], [enable_wlup_kwin=no])
+AS_IF([test x$enable_wlup_kwin = xyes], [
+  AS_IF([test x$enable_wlup != xyes],
+        [AC_MSG_ERROR([--enable-wlup-kwin requires --enable-wlup])])
+  AC_CHECK_HEADERS([sys/inotify.h sys/prctl.h], [],
+                   [AC_MSG_ERROR([KWin session startup requires inotify and prctl headers])])
+  AC_CHECK_FUNCS([inotify_init1 prctl], [],
+                 [AC_MSG_ERROR([KWin session startup requires inotify_init1 and prctl])])
+])
 AM_CONDITIONAL(XRDP_WLUP_KWIN, [test x$enable_wlup_kwin = xyes])
 AC_ARG_WITH([plasma-wayland-protocols],
             AS_HELP_STRING([--with-plasma-wayland-protocols=DIR],

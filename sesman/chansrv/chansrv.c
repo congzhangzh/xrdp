@@ -25,6 +25,16 @@
 #include "input.h"
 #endif
 
+#ifdef XRDP_WLUP_KWIN
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 #include "arch.h"
 #include "os_calls.h"
 #include "string_calls.h"
@@ -65,6 +75,9 @@ static int g_rdpdr_index = -1;
 static int g_rail_index = -1;
 
 static tbus g_term_event = 0;
+#ifdef XRDP_WLUP_KWIN
+static int g_ready_fd = -1;
+#endif
 static tintptr g_sigchld_event = 0;
 static tbus g_thread_done_event = 0;
 
@@ -1649,6 +1662,67 @@ api_con_trans_list_remove_all(void)
 }
 
 /*****************************************************************************/
+#ifdef XRDP_WLUP_KWIN
+/* Validate the inherited pipe before g_init opens any new files.
+ * Only sesexec passes a readiness descriptor for KDE sessions. */
+static int
+parse_ready_fd(int argc, char **argv)
+{
+    const char *display;
+    char *end;
+    long fd;
+    struct stat st;
+    int flags;
+
+    if (argc < 2 || strcmp(argv[1], "--ready-fd") != 0)
+    {
+        return 0;
+    }
+    display = getenv("WAYLAND_DISPLAY");
+    if (argc != 3 || display == NULL || strncmp(display, "kde-", 4) != 0 ||
+            argv[2][0] < '1' || argv[2][0] > '9')
+    {
+        return 1;
+    }
+    errno = 0;
+    fd = strtol(argv[2], &end, 10);
+    if (errno != 0 || *end != '\0' || fd < 3 || fd > INT_MAX)
+    {
+        return 1;
+    }
+    flags = fcntl((int)fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) != O_WRONLY ||
+            !(flags & O_NONBLOCK) || fstat((int)fd, &st) < 0 ||
+            !S_ISFIFO(st.st_mode) || fcntl((int)fd, F_SETFD, FD_CLOEXEC) < 0)
+    {
+        return 1;
+    }
+    g_ready_fd = (int)fd;
+    return 0;
+}
+
+static int
+report_listener(int error)
+{
+    ssize_t n = 0;
+    if (g_ready_fd < 0)
+    {
+        return error;
+    }
+    if (error == 0)
+    {
+        do
+        {
+            n = write(g_ready_fd, "R", 1);
+        }
+        while (n < 0 && errno == EINTR);
+    }
+    close(g_ready_fd);
+    g_ready_fd = -1;
+    return n != 1;
+}
+#endif
+
 static THREAD_RV THREAD_CC
 channel_thread_loop(void *in_val)
 {
@@ -1665,6 +1739,10 @@ channel_thread_loop(void *in_val)
     g_api_con_trans_list = list_create();
     setup_api_listen();
     error = setup_listen();
+#ifdef XRDP_WLUP_KWIN
+    /* Only the main listener is needed for xrdp to connect. */
+    error = report_listener(error);
+#endif
 
     if (error == 0)
     {
@@ -2036,6 +2114,12 @@ main(int argc, char **argv)
     char log_file[256];
     enum logReturns error;
     struct log_config *logconfig;
+#ifdef XRDP_WLUP_KWIN
+    if (parse_ready_fd(argc, argv) != 0)
+    {
+        return 1;
+    }
+#endif
     g_init("xrdp-chansrv"); /* os_calls */
     g_memset(g_drdynvcs, 0, sizeof(g_drdynvcs));
 
