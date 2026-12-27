@@ -386,6 +386,7 @@ on_process(void *data)
         h = (struct spa_meta_header *)
             spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*h));
         if ((h != NULL && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) ||
+                (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) ||
                 d->data == NULL || d->chunk->size == 0 || v->pixels == NULL)
         {
             /* No picture in this buffer (e.g. only the cursor changed) */
