@@ -104,6 +104,23 @@ struct kwin_mode
     int height;
 };
 
+/* KWin sends output properties in batches terminated by done. Keep
+ * modes and scale with the device that owns them, including while
+ * another device is active. */
+struct kwin_device
+{
+    struct kwin_device *next;
+    struct wlup *v;
+    struct kde_output_device_v2 *proxy;
+    int pending_enabled;
+    int enabled;
+    wl_fixed_t pending_scale;
+    wl_fixed_t scale;
+    struct kwin_mode modes[MAX_MODES];
+    int num_modes;
+    struct kde_output_device_mode_v2 *current_mode;
+};
+
 struct wlup_kwin
 {
     struct wl_display *display;
@@ -123,14 +140,12 @@ struct wlup_kwin
     struct org_kde_kwin_fake_input *fake_input;
     struct wlup_wlr_clip *clip;
 
-    /* resize */
+    /* Input and resize use the same enabled output. */
     struct kde_output_device_registry_v2 *device_registry;
-    struct kde_output_device_v2 *device; /* the first enabled device */
-    int device_enabled;                  /* of the device being described */
+    struct kwin_device *devices;
+    struct kwin_device *device;
     struct kde_output_management_v2 *management;
-    struct kwin_mode modes[MAX_MODES];
-    int num_modes;
-    struct kde_output_device_mode_v2 *current_mode;
+    struct kde_output_configuration_v2 *config; /* latest request */
     struct kde_mode_list_v2 *mode_list; /* sent, kept until applied */
     int want_width;   /* size of a custom mode not yet announced, or 0 */
     int want_height;
@@ -217,15 +232,15 @@ static const struct zkde_screencast_stream_unstable_v1_listener
 /* Output modes                                                               */
 /******************************************************************************/
 static struct kwin_mode *
-find_mode(struct wlup_kwin *k, int width, int height)
+find_mode(struct kwin_device *d, int width, int height)
 {
     int i;
 
-    for (i = 0; i < k->num_modes; ++i)
+    for (i = 0; i < d->num_modes; ++i)
     {
-        if (k->modes[i].width == width && k->modes[i].height == height)
+        if (d->modes[i].width == width && d->modes[i].height == height)
         {
-            return &k->modes[i];
+            return &d->modes[i];
         }
     }
     return NULL;
@@ -236,15 +251,15 @@ static void
 mode_size(void *data, struct kde_output_device_mode_v2 *mode,
           int32_t width, int32_t height)
 {
-    struct wlup_kwin *k = (struct wlup_kwin *)data;
+    struct kwin_device *d = (struct kwin_device *)data;
     int i;
 
-    for (i = 0; i < k->num_modes; ++i)
+    for (i = 0; i < d->num_modes; ++i)
     {
-        if (k->modes[i].mode == mode)
+        if (d->modes[i].mode == mode)
         {
-            k->modes[i].width = width;
-            k->modes[i].height = height;
+            d->modes[i].width = width;
+            d->modes[i].height = height;
         }
     }
 }
@@ -266,20 +281,20 @@ mode_preferred(void *data, struct kde_output_device_mode_v2 *mode)
 static void
 mode_removed(void *data, struct kde_output_device_mode_v2 *mode)
 {
-    struct wlup_kwin *k = (struct wlup_kwin *)data;
+    struct kwin_device *d = (struct kwin_device *)data;
     int i;
 
-    for (i = 0; i < k->num_modes; ++i)
+    for (i = 0; i < d->num_modes; ++i)
     {
-        if (k->modes[i].mode == mode)
+        if (d->modes[i].mode == mode)
         {
-            k->modes[i] = k->modes[--k->num_modes];
+            d->modes[i] = d->modes[--d->num_modes];
             break;
         }
     }
-    if (k->current_mode == mode)
+    if (d->current_mode == mode)
     {
-        k->current_mode = NULL;
+        d->current_mode = NULL;
     }
     kde_output_device_mode_v2_destroy(mode);
 }
@@ -305,6 +320,12 @@ static const struct kde_output_device_mode_v2_listener mode_listener =
 static void
 config_applied(void *data, struct kde_output_configuration_v2 *config)
 {
+    struct wlup_kwin *k = KWIN((struct wlup *)data);
+
+    if (k->config == config)
+    {
+        k->config = NULL;
+    }
     kde_output_configuration_v2_destroy(config);
 }
 
@@ -315,6 +336,13 @@ config_failed(void *data, struct kde_output_configuration_v2 *config)
     struct wlup *v = (struct wlup *)data;
     struct wlup_kwin *k = KWIN(v);
 
+    /* A reply can arrive after the active output has changed. */
+    if (k->config != config)
+    {
+        kde_output_configuration_v2_destroy(config);
+        return;
+    }
+    k->config = NULL;
     LOG(LOG_LEVEL_WARNING, "wlup/kwin: KWin did not apply an output "
         "configuration, the output keeps its size");
     kde_output_configuration_v2_destroy(config);
@@ -353,8 +381,9 @@ apply_mode(struct wlup *v, struct kwin_mode *mode)
     LOG(LOG_LEVEL_INFO, "wlup/kwin: switching the output to %dx%d",
         mode->width, mode->height);
     config = kde_output_management_v2_create_configuration(k->management);
+    k->config = config;
     kde_output_configuration_v2_add_listener(config, &config_listener, v);
-    kde_output_configuration_v2_mode(config, k->device, mode->mode);
+    kde_output_configuration_v2_mode(config, k->device->proxy, mode->mode);
     kde_output_configuration_v2_apply(config);
 }
 
@@ -367,17 +396,18 @@ static int
 request_output_size(struct wlup *v, int width, int height)
 {
     struct wlup_kwin *k = KWIN(v);
+    struct kwin_device *d = k->device;
     struct kde_output_configuration_v2 *config;
     struct kwin_mode *mode;
     int i;
 
-    if (k->device == NULL || k->management == NULL)
+    if (d == NULL || k->management == NULL)
     {
         LOG(LOG_LEVEL_WARNING, "wlup/kwin: no kde_output_management_v2 "
             "version %d, the output cannot be resized", MANAGEMENT_VERSION);
         return 0;
     }
-    if ((mode = find_mode(k, width, height)) != NULL)
+    if ((mode = find_mode(d, width, height)) != NULL)
     {
         apply_mode(v, mode);
         return 1;
@@ -389,12 +419,12 @@ request_output_size(struct wlup *v, int width, int height)
         kde_mode_list_v2_destroy(k->mode_list);
     }
     k->mode_list = kde_output_management_v2_create_mode_list(k->management);
-    for (i = 0; i < k->num_modes; ++i)
+    for (i = 0; i < d->num_modes; ++i)
     {
-        if (k->modes[i].mode == k->current_mode)
+        if (d->modes[i].mode == d->current_mode)
         {
-            kde_mode_list_v2_set_resolution(k->mode_list, k->modes[i].width,
-                                            k->modes[i].height);
+            kde_mode_list_v2_set_resolution(k->mode_list, d->modes[i].width,
+                                            d->modes[i].height);
             kde_mode_list_v2_set_refresh_rate(k->mode_list, CUSTOM_REFRESH);
             kde_mode_list_v2_add_mode(k->mode_list);
         }
@@ -406,8 +436,9 @@ request_output_size(struct wlup *v, int width, int height)
     LOG(LOG_LEVEL_INFO, "wlup/kwin: adding a %dx%d mode to the output",
         width, height);
     config = kde_output_management_v2_create_configuration(k->management);
+    k->config = config;
     kde_output_configuration_v2_add_listener(config, &config_listener, v);
-    kde_output_configuration_v2_set_custom_modes(config, k->device,
+    kde_output_configuration_v2_set_custom_modes(config, d->proxy,
             k->mode_list);
     kde_output_configuration_v2_apply(config);
     k->want_width = width;
@@ -418,8 +449,7 @@ request_output_size(struct wlup *v, int width, int height)
 /******************************************************************************/
 /* Output devices                                                             */
 /******************************************************************************/
-/* KWin describes everything about an output; only its modes and whether
- * it is enabled matter here */
+/* Ignore properties unrelated to input and resize. */
 #define IGNORE_EVENT(name, ...) \
     static void \
     device_##name(void *data, struct kde_output_device_v2 *device, \
@@ -430,7 +460,6 @@ request_output_size(struct wlup *v, int width, int height)
 IGNORE_EVENT(geometry, int32_t x, int32_t y, int32_t physical_width,
              int32_t physical_height, int32_t subpixel, const char *make,
              const char *model, int32_t transform)
-IGNORE_EVENT(scale, wl_fixed_t factor)
 IGNORE_EVENT(edid, const char *raw)
 IGNORE_EVENT(uuid, const char *uuid)
 IGNORE_EVENT(serial_number, const char *serial_number)
@@ -470,13 +499,9 @@ static void
 device_current_mode(void *data, struct kde_output_device_v2 *device,
                     struct kde_output_device_mode_v2 *mode)
 {
-    struct wlup *v = (struct wlup *)data;
-    struct wlup_kwin *k = KWIN(v);
+    struct kwin_device *d = (struct kwin_device *)data;
 
-    if (device == k->device || k->device == NULL)
-    {
-        k->current_mode = mode;
-    }
+    d->current_mode = mode;
 }
 
 /******************************************************************************/
@@ -484,17 +509,18 @@ static void
 device_mode(void *data, struct kde_output_device_v2 *device,
             struct kde_output_device_mode_v2 *mode)
 {
-    struct wlup *v = (struct wlup *)data;
-    struct wlup_kwin *k = KWIN(v);
+    struct kwin_device *d = (struct kwin_device *)data;
 
-    kde_output_device_mode_v2_add_listener(mode, &mode_listener, k);
-    if (k->num_modes < MAX_MODES && (device == k->device || k->device == NULL))
+    if (d->num_modes == MAX_MODES)
     {
-        k->modes[k->num_modes].mode = mode;
-        k->modes[k->num_modes].width = 0;
-        k->modes[k->num_modes].height = 0;
-        ++k->num_modes;
+        kde_output_device_mode_v2_destroy(mode);
+        return;
     }
+    kde_output_device_mode_v2_add_listener(mode, &mode_listener, d);
+    d->modes[d->num_modes].mode = mode;
+    d->modes[d->num_modes].width = 0;
+    d->modes[d->num_modes].height = 0;
+    ++d->num_modes;
 }
 
 /******************************************************************************/
@@ -502,37 +528,78 @@ static void
 device_enabled(void *data, struct kde_output_device_v2 *device,
                int32_t enabled)
 {
-    struct wlup *v = (struct wlup *)data;
-    struct wlup_kwin *k = KWIN(v);
+    struct kwin_device *d = (struct kwin_device *)data;
 
-    k->device_enabled = enabled;
+    d->pending_enabled = enabled;
+}
+
+/******************************************************************************/
+static void
+device_scale(void *data, struct kde_output_device_v2 *device,
+             wl_fixed_t factor)
+{
+    struct kwin_device *d = (struct kwin_device *)data;
+
+    if (factor > 0)
+    {
+        d->pending_scale = factor;
+    }
+}
+
+/******************************************************************************/
+/* The replacement may already have sent its last done. A pending
+ * custom mode belongs to the old device and cannot follow the switch. */
+static void
+select_device(struct wlup *v)
+{
+    struct wlup_kwin *k = KWIN(v);
+    struct kwin_device *d;
+
+    if (k->device != NULL)
+    {
+        if (k->device->enabled)
+        {
+            return;
+        }
+        k->config = NULL;
+        k->want_width = 0;
+        k->want_height = 0;
+        if (k->mode_list != NULL)
+        {
+            kde_mode_list_v2_destroy(k->mode_list);
+            k->mode_list = NULL;
+        }
+        if (v->resize_pending)
+        {
+            wlup_resize_finished(v);
+        }
+    }
+    d = k->devices;
+    while (d != NULL && !d->enabled)
+    {
+        d = d->next;
+    }
+    k->device = d;
 }
 
 /******************************************************************************/
 static void
 device_done(void *data, struct kde_output_device_v2 *device)
 {
-    struct wlup *v = (struct wlup *)data;
+    struct kwin_device *d = (struct kwin_device *)data;
+    struct wlup *v = d->v;
     struct wlup_kwin *k = KWIN(v);
     struct kwin_mode *mode;
 
-    if (k->device == NULL)
-    {
-        if (!k->device_enabled)
-        {
-            /* Its modes are not ours to keep */
-            k->num_modes = 0;
-            k->current_mode = NULL;
-            return;
-        }
-        k->device = device;
-    }
-    if (device != k->device || k->want_width == 0)
+    d->scale = d->pending_scale;
+    d->enabled = d->pending_enabled;
+    select_device(v);
+    if (d != k->device || k->want_width == 0)
     {
         return;
     }
     /* A custom mode asked for has arrived: switch to it */
-    if ((mode = find_mode(k, k->want_width, k->want_height)) != NULL)
+    if ((mode = find_mode(d, k->want_width, k->want_height)) != NULL)
     {
         k->want_width = 0;
         k->want_height = 0;
@@ -547,19 +614,38 @@ device_done(void *data, struct kde_output_device_v2 *device)
 
 /******************************************************************************/
 static void
+free_device(struct kwin_device *d)
+{
+    int i;
+
+    for (i = 0; i < d->num_modes; ++i)
+    {
+        kde_output_device_mode_v2_destroy(d->modes[i].mode);
+    }
+    kde_output_device_v2_release(d->proxy);
+    g_free(d);
+}
+
+/******************************************************************************/
+static void
 device_removed(void *data, struct kde_output_device_v2 *device)
 {
-    struct wlup *v = (struct wlup *)data;
-    struct wlup_kwin *k = KWIN(v);
+    struct kwin_device *d = (struct kwin_device *)data;
+    struct wlup_kwin *k = KWIN(d->v);
+    struct kwin_device **link = &k->devices;
 
-    if (device == k->device)
+    while (*link != d)
+    {
+        link = &(*link)->next;
+    }
+    *link = d->next;
+    if (k->device == d)
     {
         LOG(LOG_LEVEL_WARNING, "wlup/kwin: the output device was removed");
-        k->device = NULL;
-        k->num_modes = 0;
-        k->current_mode = NULL;
+        d->enabled = 0;
+        select_device(d->v);
     }
-    kde_output_device_v2_destroy(device);
+    free_device(d);
 }
 
 static const struct kde_output_device_v2_listener device_listener =
@@ -611,11 +697,27 @@ registry_device(void *data, struct kde_output_device_registry_v2 *registry,
 {
     struct wlup *v = (struct wlup *)data;
     struct wlup_kwin *k = KWIN(v);
+    struct kwin_device **link = &k->devices;
+    struct kwin_device *d = g_new0(struct kwin_device, 1);
 
-    /* Each device sends its state, then done(); the first one enabled
-     * becomes ours */
-    k->device_enabled = 0;
-    kde_output_device_v2_add_listener(device, &device_listener, v);
+    if (d == NULL)
+    {
+        kde_output_device_v2_release(device);
+        return;
+    }
+    d->v = v;
+    d->proxy = device;
+    d->pending_scale = wl_fixed_from_int(1);
+    while (*link != NULL)
+    {
+        link = &(*link)->next;
+    }
+    if (kde_output_device_v2_add_listener(device, &device_listener, d) != 0)
+    {
+        free_device(d);
+        return;
+    }
+    *link = d;
 }
 
 /******************************************************************************/
@@ -754,10 +856,32 @@ kwin_key(struct wlup *v, int evdev_code, int down)
 }
 
 /******************************************************************************/
+/* Both the scale and the result are 24.8 fixed point. Round only
+ * after division. xrdp may send the extent as the last coordinate. */
+static wl_fixed_t
+logical_position(int pixel, int size, wl_fixed_t scale)
+{
+    const wl_fixed_t unit = wl_fixed_from_int(1);
+    int64_t value;
+
+    if (scale <= 0 || scale == unit)
+    {
+        return wl_fixed_from_int(pixel);
+    }
+    if (size > 0 && pixel >= size)
+    {
+        pixel = size - 1;
+    }
+    value = ((int64_t)MAX(pixel, 0) * unit * unit + scale / 2) / scale;
+    return (wl_fixed_t)MIN(value, INT32_MAX);
+}
+
+/******************************************************************************/
 static void
 kwin_mouse(struct wlup *v, int msg, int x, int y)
 {
     struct wlup_kwin *k = KWIN(v);
+    wl_fixed_t scale;
     uint32_t button = 0;
     int scroll = 0;
     int down = 0;
@@ -817,9 +941,11 @@ kwin_mouse(struct wlup *v, int msg, int x, int y)
         return;
     }
 
-    /* The output is the whole of KWin's space, at scale 1 */
+    /* The single output starts at (0, 0). Fake input uses logical units. */
+    scale = k->device != NULL ? k->device->scale : wl_fixed_from_int(1);
     org_kde_kwin_fake_input_pointer_motion_absolute(k->fake_input,
-            wl_fixed_from_int(x), wl_fixed_from_int(y));
+            logical_position(x, v->server_width, scale),
+            logical_position(y, v->server_height, scale));
     if (button != 0)
     {
         org_kde_kwin_fake_input_button(k->fake_input, button,
@@ -974,16 +1100,17 @@ kwin_connect(struct wlup *v, int fd)
     }
 
     /* Match the output to the size the RDP client asked for */
-    if (k->device != NULL && k->current_mode != NULL)
+    if (k->device != NULL && k->device->current_mode != NULL)
     {
+        struct kwin_device *d = k->device;
         struct kwin_mode *mode = NULL;
         int i;
 
-        for (i = 0; i < k->num_modes; ++i)
+        for (i = 0; i < d->num_modes; ++i)
         {
-            if (k->modes[i].mode == k->current_mode)
+            if (d->modes[i].mode == d->current_mode)
             {
-                mode = &k->modes[i];
+                mode = &d->modes[i];
             }
         }
         if (mode != NULL && (mode->width != v->server_width ||
@@ -1006,7 +1133,6 @@ static void
 kwin_disconnect(struct wlup *v)
 {
     struct wlup_kwin *k = KWIN(v);
-    int i;
 
     if (k == NULL)
     {
@@ -1030,13 +1156,12 @@ kwin_disconnect(struct wlup *v)
     {
         kde_mode_list_v2_destroy(k->mode_list);
     }
-    for (i = 0; i < k->num_modes; ++i)
+    while (k->devices != NULL)
     {
-        kde_output_device_mode_v2_destroy(k->modes[i].mode);
-    }
-    if (k->device != NULL)
-    {
-        kde_output_device_v2_destroy(k->device);
+        struct kwin_device *d = k->devices;
+
+        k->devices = d->next;
+        free_device(d);
     }
     if (k->device_registry != NULL)
     {
