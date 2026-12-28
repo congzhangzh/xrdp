@@ -639,6 +639,42 @@ static const struct kde_output_device_registry_v2_listener
 /******************************************************************************/
 /* Wayland globals                                                            */
 /******************************************************************************/
+/* The cast output is bound at wl_output version 1 (geometry and mode). */
+static void
+output_geometry(void *data, struct wl_output *output, int32_t x, int32_t y,
+                int32_t physical_width, int32_t physical_height,
+                int32_t subpixel, const char *make, const char *model,
+                int32_t transform)
+{
+}
+
+/******************************************************************************/
+static void
+output_mode(void *data, struct wl_output *output, uint32_t flags,
+            int32_t width, int32_t height, int32_t refresh)
+{
+    struct wlup *v = (struct wlup *)data;
+    struct wlup_kwin *k = KWIN(v);
+
+    /* A virtual output can follow the stream size. Update the existing
+     * stream only once KWin has switched to the requested mode. The
+     * negotiated PipeWire format still completes the resize. */
+    if ((flags & WL_OUTPUT_MODE_CURRENT) && v->resize_pending &&
+            width == v->resize_width && height == v->resize_height &&
+            k->pwc != NULL)
+    {
+        /* Capture logs errors. Keep the existing timeout as a fallback. */
+        wlup_pwc_set_size(k->pwc, width, height);
+    }
+}
+
+static const struct wl_output_listener output_listener =
+{
+    .geometry = output_geometry,
+    .mode = output_mode,
+};
+
+/******************************************************************************/
 static void
 registry_global(void *data, struct wl_registry *registry, uint32_t name,
                 const char *interface, uint32_t version)
@@ -680,6 +716,11 @@ registry_global(void *data, struct wl_registry *registry, uint32_t name,
     {
         k->output = (struct wl_output *)
                     wl_registry_bind(registry, name, &wl_output_interface, 1);
+        if (k->output != NULL &&
+                wl_output_add_listener(k->output, &output_listener, v) != 0)
+        {
+            LOG(LOG_LEVEL_WARNING, "wlup/kwin: cannot track the cast output mode");
+        }
     }
     else if (strcmp(interface,
                     zkde_screencast_unstable_v1_interface.name) == 0)
