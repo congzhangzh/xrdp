@@ -415,6 +415,16 @@ process_eclip_pdu(struct wlup *v, struct stream *s)
             {
                 return handle_format_data_response(v, s);
             }
+            else if (msg_flags == CB_RESPONSE_FAIL)
+            {
+                struct wlup_clip *c = (struct wlup_clip *)v->clip;
+
+                /* A failed response also completes exactly one request. */
+                if (c->active_data_requests > 0)
+                {
+                    --c->active_data_requests;
+                }
+            }
             break;
         case CB_CLIP_CAPS:
             return handle_caps(v, s);

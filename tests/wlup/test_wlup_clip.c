@@ -119,6 +119,82 @@ START_TEST(test_client_text_to_session)
 END_TEST
 
 /******************************************************************************/
+static void
+client_letter(char letter)
+{
+    const char text[] = {letter, 0, 0, 0};
+
+    send_from_client(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, text,
+                     sizeof(text));
+}
+
+static void
+client_failure(void)
+{
+    send_from_client(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, "", 0);
+}
+
+/* A failure must neither clear the old text nor suppress later updates. */
+START_TEST(test_client_text_after_failure)
+{
+    client_format_list();
+    client_letter('A');
+    client_format_list();
+    client_failure();
+    ck_assert_str_eq(mock.clip_text, "A");
+    client_format_list();
+    client_letter('B');
+    ck_assert_str_eq(mock.clip_text, "B");
+    client_format_list();
+    client_letter('C');
+    ck_assert_str_eq(mock.clip_text, "C");
+}
+END_TEST
+
+START_TEST(test_client_unexpected_failure)
+{
+    client_failure();
+    client_format_list();
+    client_letter('A');
+    ck_assert_str_eq(mock.clip_text, "A");
+}
+END_TEST
+
+START_TEST(test_client_overlap_success_success)
+{
+    client_format_list();
+    client_format_list();
+    client_letter('A');
+    ck_assert_str_eq(mock.clip_text, "");
+    client_letter('B');
+    ck_assert_str_eq(mock.clip_text, "B");
+}
+END_TEST
+
+START_TEST(test_client_overlap_failure_success)
+{
+    client_format_list();
+    client_format_list();
+    client_failure();
+    ck_assert_str_eq(mock.clip_text, "");
+    client_letter('B');
+    ck_assert_str_eq(mock.clip_text, "B");
+}
+END_TEST
+
+START_TEST(test_client_overlap_success_failure)
+{
+    client_format_list();
+    client_format_list();
+    client_letter('A');
+    client_failure();
+    ck_assert_str_eq(mock.clip_text, "");
+    client_format_list();
+    client_letter('C');
+    ck_assert_str_eq(mock.clip_text, "C");
+}
+END_TEST
+
 /* UTF-8 text from the session reaches the client as UTF-16, LF as CR LF */
 START_TEST(test_session_text_to_client)
 {
@@ -197,6 +273,11 @@ make_suite_wlup_clip(void)
     tcase_add_checked_fixture(tc, setup, teardown);
     tcase_add_test(tc, test_open_starts_exchange);
     tcase_add_test(tc, test_client_text_to_session);
+    tcase_add_test(tc, test_client_text_after_failure);
+    tcase_add_test(tc, test_client_unexpected_failure);
+    tcase_add_test(tc, test_client_overlap_success_success);
+    tcase_add_test(tc, test_client_overlap_failure_success);
+    tcase_add_test(tc, test_client_overlap_success_failure);
     tcase_add_test(tc, test_session_text_to_client);
     tcase_add_test(tc, test_unchanged_text_announced_once);
     tcase_add_test(tc, test_chunked_pdu);
