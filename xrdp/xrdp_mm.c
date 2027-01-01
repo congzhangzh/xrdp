@@ -5800,6 +5800,14 @@ xrdp_mm_setup_mod2(struct xrdp_mm *self)
             mod->mod_set_param(mod, name, value);
         }
 
+        /* NV12 capture alone does not distinguish AVC420 from AV1.
+         * Set the encoder capability after the login parameters. */
+        if (IS_WLUP_SESSION_CODE(self->code))
+        {
+            mod->mod_set_param(mod, "gfx_planar_refine",
+                               self->egfx_flags == XRDP_EGFX_H264 ? "1" : "0");
+        }
+
         /* A second connection to the session from sesman. The module
          * makes its own copy, ours is closed with the others */
         if (self->sesman_aux_fd >= 0)

@@ -150,6 +150,7 @@ struct wlup
 
     /* frames to the GFX H.264 encoder (wlup_gfx.c) */
     int gfx_h264;            /* else server_paint_rect() */
+    int gfx_planar_refine;   /* server accepts PLANAR after AVC420 */
     int gfx_yuv444;          /* frames as XRDP_yuv444_709fr, not NV12 */
     /* xrdp's, for the client's monitors at the time of each frame */
     const struct xrdp_client_info *client_info;
@@ -163,6 +164,16 @@ struct wlup
      * compositor may write to the image (the backend's pixels_busy()) */
     char *gfx_shadow;
     size_t gfx_shadow_size;
+
+    /* Only timestamps, never a second desktop. At most 8192 x 8192. */
+    struct
+    {
+        unsigned int changed[128 * 128]; /* 64x64 tiles; zero if clean */
+        int pending;
+        int cursor;
+        unsigned int last;
+        unsigned int last_avc;
+    } refine;
 
     /* bitmap output (no GFX) in frames the client acknowledges, if it
      * does (server_frame_marker()): the next frame waits for the ack */

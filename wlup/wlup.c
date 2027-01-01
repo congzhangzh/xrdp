@@ -25,6 +25,7 @@
 #endif
 
 #include <fcntl.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "wlup.h"
@@ -479,6 +480,10 @@ lib_mod_set_param(struct wlup *v, const char *name, const char *value)
         }
         v->pipewire_fd = fcntl(g_atoi(value), F_DUPFD_CLOEXEC, 3);
     }
+    else if (g_strcasecmp(name, "gfx_planar_refine") == 0)
+    {
+        v->gfx_planar_refine = g_strcmp(value, "1") == 0;
+    }
     else if (g_strcasecmp(name, "client_info") == 0)
     {
         const struct xrdp_client_info *ci =
@@ -602,7 +607,11 @@ lib_mod_suppress_output(struct wlup *v, int suppress,
     LOG(LOG_LEVEL_INFO, "wlup: output %s",
         suppress ? "suppressed" : "resumed");
     v->suppress_output = suppress;
-    if (!suppress)
+    if (suppress)
+    {
+        memset(&v->refine, 0, sizeof(v->refine));
+    }
+    else
     {
         wlup_begin_update(v);
         paint_region(v, 0, 0, v->buffer_width, v->buffer_height);

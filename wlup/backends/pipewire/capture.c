@@ -533,6 +533,7 @@ discard_picture(struct wlup_pwc *c)
 
     v->awaiting_picture = 1;
     v->need_full_paint = 1;
+    memset(&v->refine, 0, sizeof(v->refine));
     v->gfx_num_damage = 0;
     v->gfx_damage_overflow = 0;
     c->num_held = 0;
