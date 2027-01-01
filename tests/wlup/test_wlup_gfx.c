@@ -358,6 +358,90 @@ START_TEST(test_damage_between_monitors)
 END_TEST
 
 /******************************************************************************/
+/* Check the actual mapping handed to server_egfx_cmd(). A two-pixel
+ * offset and a 70-pixel stride exercise unaligned rows, vector boundaries
+ * and scalar tails. The rest of the anonymous mapping must stay zero. */
+START_TEST(test_nv12_partial_frame)
+{
+    enum { W = 70, H = 26, X = 2, Y = 2, CY = H - 4, BYTES = W * H * 3 / 2 };
+    static const int widths[] = {2, 14, 16, 18, 30, 32, 34, 64};
+    int cx = widths[_i];
+    uint8_t expected[BYTES] = {0};
+    uint32_t seed = 0x7d90ba31u;
+    uint32_t *pixels;
+    int x;
+    int y;
+    int i;
+
+    /* The mock backend always starts with a 64x48 output. */
+    g_free(v->pixels);
+    v->pixels_size = W * H * 4;
+    v->pixels = g_malloc(v->pixels_size, 1);
+    ck_assert_ptr_nonnull(v->pixels);
+    v->server_width = v->buffer_width = W;
+    v->server_height = v->buffer_height = H;
+    pixels = (uint32_t *)v->pixels;
+    /* Identical input across widths, including a varying unused X byte. */
+    for (i = 0; i < W * H; ++i)
+    {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        pixels[i] = seed;
+    }
+
+    /* Scalar BT.709 full range. Bias before division to avoid a signed
+     * right shift. Each pixel is truncated before averaging the 2x2 block. */
+    for (y = Y; y < Y + CY; y += 2)
+    {
+        for (x = X; x < X + cx; x += 2)
+        {
+            int uv = W * H + (y / 2) * W + x;
+            int sum_u = 0;
+            int sum_v = 0;
+
+            for (i = 0; i < 4; ++i)
+            {
+                int pos = (y + i / 2) * W + x + i % 2;
+                uint32_t p = pixels[pos];
+                int r = (p >> 16) & 255;
+                int g = (p >> 8) & 255;
+                int b = p & 255;
+
+                expected[pos] = (54 * r + 183 * g + 18 * b) / 256;
+                sum_u += (32768 - 29 * r - 99 * g + 128 * b) / 256;
+                sum_v += (32768 + 128 * r - 116 * g - 12 * b) / 256;
+            }
+            expected[uv] = (sum_u + 2) / 4;
+            expected[uv + 1] = (sum_v + 2) / 4;
+        }
+    }
+
+    wlup_gfx_add_damage(v, X, Y, cx, CY);
+    ck_assert_int_eq(wlup_gfx_poll(v), 0);
+    ck_assert_int_eq(frames_sent, 1);
+    ck_assert_int_eq(kept[0].full_bytes, BYTES);
+    ck_assert_int_eq(kept[0].data_bytes, BYTES);
+    ck_assert_int_eq(kept[0].cmd_bytes, 16 + 45 + 12);
+    ck_assert_int_eq(u16_at(0, W2S_SURFACE + 2), 11); /* AVC420 */
+    ck_assert_int_eq(u16_at(0, W2S_NUM_D), 1);
+    ck_assert_int_eq(u16_at(0, W2S_RECT_D + 8), 1); /* one copy rect */
+    ck_assert_int_eq(u16_at(0, W2S_RECT_D + 10), X);
+    ck_assert_int_eq(u16_at(0, W2S_RECT_D + 12), Y);
+    ck_assert_int_eq(u16_at(0, W2S_RECT_D + 14), cx);
+    ck_assert_int_eq(u16_at(0, W2S_RECT_D + 16), CY);
+    for (i = 0; i < BYTES; ++i)
+    {
+        if (kept[0].data[i] != expected[i])
+        {
+            ck_abort_msg("NV12 width %d, byte %d: got %d, expected %d",
+                         cx, i, kept[0].data[i], expected[i]);
+        }
+    }
+}
+END_TEST
+
+/******************************************************************************/
 /* AV1 in 4:4:4: xrdp asks for yuv444, a 32-bit pixel each,
  * 0xff << 24 | V << 16 | U << 8 | Y, with a U and V for every pixel */
 START_TEST(test_yuv444_frame)
@@ -402,6 +486,7 @@ make_suite_wlup_gfx(void)
     tcase_add_test(tc, test_ack_beyond_last_frame);
     tcase_add_test(tc, test_reset_forgets_frame);
     tcase_add_test(tc, test_shadow_copy_widened);
+    tcase_add_loop_test(tc, test_nv12_partial_frame, 0, 8);
     tcase_add_test(tc, test_frame_per_monitor);
     tcase_add_test(tc, test_monitors_wait_for_last_ack);
     tcase_add_test(tc, test_only_damaged_monitor);

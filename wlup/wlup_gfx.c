@@ -168,6 +168,71 @@ wlup_gfx_free_shadow(struct wlup *v)
 }
 
 /******************************************************************************/
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+
+/* Two 8-pixel loads. Packing is lane-local, giving groups 0,2,1,3.
+ * Preserve the exact per-pixel shifts of the scalar tail below.
+ * The biased U and V numerators are in [128,65408]. */
+__attribute__((target("avx2")))
+static inline __m256i
+convert16(const uint32_t *p, uint8_t *dy, __m256i *v)
+{
+    __m256i lo = _mm256_loadu_si256((const __m256i *)p);
+    __m256i hi = _mm256_loadu_si256((const __m256i *)(p + 8));
+    __m256i mask = _mm256_set1_epi32(255);
+    __m256i b = _mm256_packus_epi32(_mm256_and_si256(lo, mask),
+                                    _mm256_and_si256(hi, mask));
+    __m256i g = _mm256_packus_epi32(_mm256_and_si256(_mm256_srli_epi32(lo, 8), mask),
+                                    _mm256_and_si256(_mm256_srli_epi32(hi, 8), mask));
+    __m256i r = _mm256_packus_epi32(_mm256_and_si256(_mm256_srli_epi32(lo, 16), mask),
+                                    _mm256_and_si256(_mm256_srli_epi32(hi, 16), mask));
+    __m256i y = _mm256_add_epi16(_mm256_mullo_epi16(r, _mm256_set1_epi16(54)),
+                                 _mm256_mullo_epi16(g, _mm256_set1_epi16(183)));
+    __m256i u = _mm256_sub_epi16(_mm256_slli_epi16(b, 7),
+                                 _mm256_mullo_epi16(g, _mm256_set1_epi16(99)));
+    __m256i z = _mm256_sub_epi16(_mm256_slli_epi16(r, 7),
+                                 _mm256_mullo_epi16(g, _mm256_set1_epi16(116)));
+    __m256i bias = _mm256_set1_epi16(-32768);
+    __m128i pixels;
+
+    y = _mm256_add_epi16(y, _mm256_mullo_epi16(b, _mm256_set1_epi16(18)));
+    u = _mm256_sub_epi16(u, _mm256_mullo_epi16(r, _mm256_set1_epi16(29)));
+    z = _mm256_sub_epi16(z, _mm256_mullo_epi16(b, _mm256_set1_epi16(12)));
+    y = _mm256_permute4x64_epi64(_mm256_srli_epi16(y, 8), 0xd8);
+    pixels = _mm_packus_epi16(_mm256_castsi256_si128(y), _mm256_extracti128_si256(y, 1));
+    _mm_storeu_si128((__m128i *)dy, pixels);
+    *v = _mm256_srli_epi16(_mm256_add_epi16(z, bias), 8);
+    return _mm256_srli_epi16(_mm256_add_epi16(u, bias), 8);
+}
+
+/* Process the vector-sized prefix only. The caller handles all tails. */
+__attribute__((target("avx2")))
+static void
+convert_rows(const uint32_t *s0, const uint32_t *s1, uint8_t *y0,
+             uint8_t *y1, uint8_t *uv, int n)
+{
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    int x;
+
+    for (x = 0; x < n; x += 16)
+    {
+        __m256i v0;
+        __m256i v1;
+        __m256i u0 = convert16(s0 + x, y0 + x, &v0);
+        __m256i u1 = convert16(s1 + x, y1 + x, &v1);
+        __m256i sum = _mm256_hadd_epi16(_mm256_add_epi16(u0, u1),
+                                        _mm256_add_epi16(v0, v1));
+        __m128i pairs;
+
+        sum = _mm256_srli_epi16(_mm256_add_epi16(sum, _mm256_set1_epi16(2)), 2);
+        sum = _mm256_permutevar8x32_epi32(sum, order);
+        pairs = _mm_packus_epi16(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
+        _mm_storeu_si128((__m128i *)(uv + x), _mm_unpacklo_epi8(pairs, _mm_srli_si128(pairs, 8)));
+    }
+}
+#endif
+
 /* Converts a rectangle with even coordinates from 32-bit xRGB to NV12,
  * BT.709 full range: the format xrdp asks for with XRDP_nv12_709fr */
 static void
@@ -189,7 +254,22 @@ xrgb_to_nv12_709fr(const uint8_t *src, int src_stride,
         s[1] = (const uint32_t *)(src + (size_t)(y + 1) * src_stride) + x1;
         dy[0] = dst_y + (size_t)y * dst_stride + x1;
         dy[1] = dst_y + (size_t)(y + 1) * dst_stride + x1;
-        for (x = x1; x < x2; x += 2)
+        x = x1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (x2 - x1 >= 16 && __builtin_cpu_supports("avx2"))
+        {
+            int n = (x2 - x1) & ~15;
+
+            convert_rows(s[0], s[1], dy[0], dy[1], duv, n);
+            s[0] += n;
+            s[1] += n;
+            dy[0] += n;
+            dy[1] += n;
+            duv += n;
+            x += n;
+        }
+#endif
+        for (; x < x2; x += 2)
         {
             int u_sum = 0;
             int v_sum = 0;
@@ -390,6 +470,13 @@ send_monitor_frame(struct wlup *v, const struct gfx_monitor *m, int *sent)
             m->width, m->height);
         return 1;
     }
+#if defined(MADV_HUGEPAGE)
+    if (!v->gfx_yuv444 && num_c == 1 && copy_rects[0] == 0 && copy_rects[1] == 0 &&
+            copy_rects[2] == m->width && copy_rects[3] == m->height)
+    {
+        madvise(data, data_bytes, MADV_HUGEPAGE);
+    }
+#endif
     src = (const uint8_t *)(v->gfx_shadow != NULL ? v->gfx_shadow : v->pixels);
     src += ((size_t)m->y * v->buffer_width + m->x) * 4;
     for (i = 0; i < num_c; ++i)
