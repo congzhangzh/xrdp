@@ -24,7 +24,9 @@
 #include <sys/mman.h>
 
 #include "os_calls.h"
+#include "wlup_backend.h"
 #include "wlup_gfx.h"
+#include "xrdp_constants.h"
 
 #include "test_wlup.h"
 
@@ -133,6 +135,252 @@ teardown(void)
 }
 
 /******************************************************************************/
+static struct xrdp_client_info single;
+
+static void
+desktop(int width, int height)
+{
+    g_free(v->pixels);
+    v->pixels_size = (size_t)width * height * 4;
+    v->pixels = g_malloc(v->pixels_size, 1);
+    ck_assert_ptr_nonnull(v->pixels);
+    v->server_width = v->buffer_width = width;
+    v->server_height = v->buffer_height = height;
+    v->backend = WLUP_BACKEND_KWIN;
+    memset(&single, 0, sizeof(single));
+    single.capture_format = XRDP_nv12_709fr;
+    single.capture_code = CC_GFX_A2;
+    single.display_sizes.session_width = width;
+    single.display_sizes.session_height = height;
+    v->client_info = &single;
+    wlup_gfx_init(v, &single);
+    ck_assert_int_eq(v->mod_set_param(v, "gfx_planar_refine", "1"), 0);
+}
+
+/* No sleeping and no simulated client ack. Age the tiles independently. */
+static void
+age_tiles(void)
+{
+    unsigned int past = g_get_elapsed_ms() - 500;
+    int i;
+
+    v->refine.last_avc = v->refine.last = past;
+    for (i = 0; i < 128 * 128; ++i)
+    {
+        if (v->refine.changed[i])
+        {
+            v->refine.changed[i] = past ? past : 1;
+        }
+    }
+}
+
+static void
+damage(int x, int y, int cx, int cy)
+{
+    wlup_gfx_add_damage(v, x, y, cx, cy);
+    ck_assert_int_eq(wlup_gfx_poll(v), 0);
+}
+
+START_TEST(test_planar_queue)
+{
+    int timeout = -1;
+
+    desktop(64, 48);
+    damage(1, 2, 8, 8);
+    wlup_gfx_frame_ack(v, 1);
+    wlup_gfx_get_timeout(v, &timeout);
+    ck_assert_int_ge(timeout, 0);
+    ck_assert_int_le(timeout, 350);
+    ck_assert_int_eq(frames_sent, 1);
+    age_tiles();
+    ((uint32_t *)v->pixels)[47 * 64] = 0x121314;
+    wlup_gfx_poll(v);
+    ck_assert_int_eq(frames_sent, 2);
+    ck_assert_int_eq(u16_at(0, 26), 11);
+    ck_assert_int_eq(u16_at(1, 26), 10);
+    ck_assert_int_eq(u32_at(1, 8), 2);
+    ck_assert_int_eq(u32_at(1, 51), 2);
+    ck_assert_int_eq(u16_at(1, 39), 64);
+    ck_assert_int_eq(u16_at(1, 41), 48);
+    ck_assert_int_eq(kept[1].data[0], 0x14);
+    ck_assert_int_eq(v->refine.pending, 0);
+    damage(2, 2, 6, 6);
+    wlup_gfx_frame_ack(v, 1);
+    ck_assert_int_eq(frames_sent, 2);
+    wlup_gfx_frame_ack(v, 2);
+    ck_assert_int_eq(frames_sent, 3);
+    ck_assert_int_eq(u16_at(2, 26), 11);
+    ck_assert_int_eq(u32_at(2, 8), 3);
+}
+END_TEST
+
+START_TEST(test_planar_damage_first)
+{
+    desktop(64, 48);
+    damage(0, 0, 64, 48);
+    age_tiles();
+    damage(0, 0, 16, 16);
+    wlup_gfx_frame_ack(v, 1);
+    ck_assert_int_eq(frames_sent, 2);
+    ck_assert_int_eq(u16_at(1, 26), 11);
+    ck_assert_int_eq(v->refine.pending, 1);
+    wlup_gfx_frame_ack(v, 2);
+    ck_assert_int_eq(frames_sent, 2);
+}
+END_TEST
+
+START_TEST(test_planar_local_activity)
+{
+    desktop(192, 48);
+    damage(0, 0, 192, 48);
+    age_tiles();
+    damage(8, 8, 12, 12);
+    wlup_gfx_frame_ack(v, 1);
+    wlup_gfx_frame_ack(v, 2);
+    ck_assert_int_eq(frames_sent, 3);
+    ck_assert_int_eq(u16_at(2, 26), 10);
+    ck_assert_int_eq(u16_at(2, 35), 64);
+    ck_assert_int_eq(v->refine.pending, 2);
+    ck_assert_int_eq(kept[2].cmd_bytes, 55);
+}
+END_TEST
+
+START_TEST(test_planar_batch)
+{
+    int timeout = -1;
+
+    desktop(1088, 64);
+    damage(0, 0, 1088, 64);
+    age_tiles();
+    wlup_gfx_frame_ack(v, 1);
+    ck_assert_int_eq(kept[1].cmd_bytes, 16 + 16 * 27 + 12);
+    ck_assert_int_eq(kept[1].full_bytes, 262144);
+    ck_assert_uint_eq(u32_at(1, 29 + 15 * 27), 15 * 64 * 64 * 4);
+    ck_assert_int_eq(v->refine.pending, 1);
+    age_tiles();
+    wlup_gfx_frame_ack(v, 2);
+    ck_assert_int_eq(u16_at(2, 35), 1024);
+    wlup_gfx_frame_ack(v, 3);
+    wlup_gfx_get_timeout(v, &timeout);
+    ck_assert_int_eq(timeout, -1);
+}
+END_TEST
+
+START_TEST(test_planar_lost_ack)
+{
+    int timeout = -1;
+
+    desktop(64, 48);
+    damage(0, 0, 64, 48);
+    age_tiles();
+    wlup_gfx_get_timeout(v, &timeout);
+    ck_assert_int_gt(timeout, 0);
+    wlup_gfx_poll(v);
+    ck_assert_int_eq(frames_sent, 1);
+    v->gfx_sent_time = g_get_elapsed_ms() - 2100;
+    wlup_gfx_poll(v);
+    ck_assert_int_eq(frames_sent, 2);
+    ck_assert_int_eq(u16_at(1, 26), 10);
+}
+END_TEST
+
+START_TEST(test_planar_halo)
+{
+    desktop(192, 192);
+    damage(64, 64, 64, 64);
+    ck_assert_int_eq(v->refine.pending, 9);
+    age_tiles();
+    wlup_gfx_frame_ack(v, 1);
+    ck_assert_int_eq(kept[1].cmd_bytes, 16 + 9 * 27 + 12);
+}
+END_TEST
+
+static int
+reject_frame(struct wlup *w, char *cmd, int cmd_bytes, char *data, int data_bytes)
+{
+    munmap(data, data_bytes);
+    return 1;
+}
+
+START_TEST(test_planar_error)
+{
+    desktop(64, 48);
+    damage(0, 0, 64, 48);
+    wlup_gfx_frame_ack(v, 1);
+    v->server_egfx_cmd = reject_frame;
+    age_tiles();
+    ck_assert_int_eq(wlup_gfx_poll(v), 1);
+    ck_assert_int_eq(v->gfx_frame_id, 1);
+    ck_assert_int_eq(v->refine.pending, 1);
+    v->server_egfx_cmd = egfx_cmd;
+    wlup_gfx_poll(v);
+    ck_assert_int_eq(frames_sent, 2);
+    ck_assert_int_eq(v->refine.pending, 0);
+}
+END_TEST
+
+START_TEST(test_planar_exclusions)
+{
+    int timeout = -1;
+
+    desktop(64, 48);
+    damage(0, 0, 64, 48);
+    age_tiles();
+    switch (_i)
+    {
+        case 0:
+            v->gfx_h264 = 0;
+            break;
+        case 1:
+            v->gfx_yuv444 = 1;
+            break;
+        case 2:
+            v->backend = WLUP_BACKEND_WLROOTS;
+            break;
+        case 3:
+            use_two_monitors(32);
+            break;
+        case 4:
+            v->awaiting_picture = 1;
+            break;
+        case 5:
+            v->mod_suppress_output(v, 1, 0, 0, 0, 0);
+            ck_assert_int_eq(v->refine.pending, 0);
+            break;
+        case 6:
+            v->resize_pending = 1;
+            break;
+        case 7:
+            v->server_width--;
+            break;
+        case 8:
+            v->pixels_size--;
+            break;
+        case 9:
+            wlup_gfx_reset(v);
+            break;
+        case 10:
+            single.display_sizes.monitorCount = 1;
+            single.display_sizes.minfo_wm[0].left = 1;
+            break;
+        case 11:
+            single.display_sizes.session_width--;
+            break;
+        case 12:
+            /* AV1 4:2:0 also uses NV12, but has no AVC refinement. */
+            ck_assert_int_eq(v->mod_set_param(v, "gfx_planar_refine", "0"), 0);
+            break;
+    }
+    wlup_gfx_frame_ack(v, 1);
+    wlup_gfx_get_timeout(v, &timeout);
+    ck_assert_int_eq(frames_sent, 1);
+    ck_assert_int_eq(timeout, -1);
+}
+END_TEST
+
+/******************************************************************************/
+
+
 START_TEST(test_damage_kept_then_merged)
 {
     short *d = v->gfx_damage;
@@ -188,6 +436,82 @@ START_TEST(test_nothing_to_send)
 END_TEST
 
 /******************************************************************************/
+START_TEST(test_gfx_suppressed_ack)
+{
+    int timeout = -1;
+    wlup_gfx_add_damage(v, 0, 0, 10, 10);
+    ck_assert_int_eq(wlup_gfx_poll(v), 0);
+    ck_assert_int_eq(frames_sent, 1);
+    wlup_gfx_add_damage(v, 12, 12, 10, 10);
+    v->mod_suppress_output(v, 1, 0, 0, 0, 0);
+    wlup_gfx_get_timeout(v, &timeout);
+    ck_assert_int_eq(timeout, -1);
+    wlup_gfx_frame_ack(v, v->gfx_frame_id);
+    ck_assert_int_eq(frames_sent, 1);
+    v->mod_suppress_output(v, 0, 0, 0, 64, 48);
+    ck_assert_int_eq(frames_sent, 2);
+    ck_assert_int_eq(v->gfx_num_damage, 0);
+}
+END_TEST
+
+START_TEST(test_gfx_waits_for_desktop_copy)
+{
+    use_two_monitors(32);
+    v->awaiting_picture = 1;
+    wlup_gfx_add_damage(v, 0, 0, 64, 48);
+    ck_assert_int_eq(wlup_gfx_poll(v), 0);
+    ck_assert_int_eq(frames_sent, 0);
+    v->mod_server_monitor_full_invalidate(v, 64, 48);
+    ck_assert_int_eq(frames_sent, 0);
+    v->awaiting_picture = 0;
+    v->mod_server_monitor_full_invalidate(v, 64, 48);
+    ck_assert_int_eq(frames_sent, 2);
+}
+END_TEST
+
+/* Simulate a backend releasing a held rectangle when the queue drains. */
+static void
+release_damage(struct wlup *w)
+{
+    wlup_begin_update(w);
+    wlup_paint_region(w, 0, 0, 10, 10);
+    wlup_end_update(w);
+}
+
+START_TEST(test_gfx_release_damage)
+{
+    const struct wlup_backend_ops *saved = v->ops;
+    struct wlup_backend_ops ops = *saved;
+
+    ops.frames_wanted = release_damage;
+    v->ops = &ops;
+    if (_i == 0)
+    {
+        ck_assert_int_eq(v->mod_check_wait_objs(v), 0);
+    }
+    else if (_i == 1)
+    {
+        ck_assert_int_eq(v->mod_frame_ack(v, 0, INT_MAX), 0);
+    }
+    else
+    {
+        v->mod_suppress_output(v, 1, 0, 0, 0, 0);
+        v->mod_suppress_output(v, 0, 0, 0, 64, 48);
+    }
+    v->ops = saved;
+    ck_assert_int_eq(frames_sent, 1);
+    ck_assert_int_eq(v->gfx_num_damage, 0);
+}
+END_TEST
+
+START_TEST(test_gfx_invalidate)
+{
+    ck_assert_int_eq(v->mod_event(v, WM_INVALIDATE, 0, (64 << 16) | 48, 0, 0), 0);
+    ck_assert_int_eq(frames_sent, 1);
+    ck_assert_int_eq(v->gfx_num_damage, 0);
+}
+END_TEST
+
 /* A frame whose ack never comes does not stop the frames for good */
 START_TEST(test_lost_ack)
 {
@@ -397,6 +721,10 @@ make_suite_wlup_gfx(void)
     tcase_add_test(tc, test_damage_kept_then_merged);
     tcase_add_test(tc, test_frames_wait_for_ack);
     tcase_add_test(tc, test_nothing_to_send);
+    tcase_add_test(tc, test_gfx_suppressed_ack);
+    tcase_add_test(tc, test_gfx_waits_for_desktop_copy);
+    tcase_add_loop_test(tc, test_gfx_release_damage, 0, 3);
+    tcase_add_test(tc, test_gfx_invalidate);
     tcase_add_test(tc, test_lost_ack);
     tcase_add_test(tc, test_no_timeout_when_acked);
     tcase_add_test(tc, test_ack_beyond_last_frame);
@@ -407,6 +735,14 @@ make_suite_wlup_gfx(void)
     tcase_add_test(tc, test_only_damaged_monitor);
     tcase_add_test(tc, test_damage_between_monitors);
     tcase_add_test(tc, test_yuv444_frame);
+    tcase_add_test(tc, test_planar_queue);
+    tcase_add_test(tc, test_planar_damage_first);
+    tcase_add_test(tc, test_planar_local_activity);
+    tcase_add_test(tc, test_planar_batch);
+    tcase_add_test(tc, test_planar_lost_ack);
+    tcase_add_test(tc, test_planar_halo);
+    tcase_add_test(tc, test_planar_error);
+    tcase_add_loop_test(tc, test_planar_exclusions, 0, 13);
     suite_add_tcase(s, tc);
     return s;
 }

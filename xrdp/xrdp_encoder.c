@@ -29,6 +29,7 @@
 #include "fifo.h"
 #include "xrdp_egfx.h"
 #include "string_calls.h"
+#include "libxrdp.h"
 
 #ifdef XRDP_RFXCODEC
 #include "rfxcodec_encode.h"
@@ -810,6 +811,98 @@ gfx_send_done(struct xrdp_encoder *self, XRDP_ENC_DATA *enc,
     return 0;
 }
 
+#if defined(XRDP_X264) || defined(XRDP_OPENH264)
+/*****************************************************************************/
+/* One lossless tile in a regular GFX frame. The module supplies up to 16
+ * bottom-up, tightly packed XRGB tiles in the frame mapping. The zero
+ * rectangle count prevents older AVC parsers from treating this as NV12.
+ * Only the internal command uses an offset. The client gets ordinary
+ * PLANAR data, with no AVC metadata or additional frame markers. */
+static struct stream *
+gfx_planar_tile(struct xrdp_encoder *self, struct xrdp_egfx_bulk *bulk,
+                struct stream *in_s, const struct xrdp_enc_gfx_cmd *cmd,
+                int surface_id)
+{
+    const struct xrdp_client_info *ci = self->mm->wm->client_info;
+    const struct display_size_description *ds = &ci->display_sizes;
+    struct xrdp_egfx_rect rect;
+    struct stream out = {0};
+    struct stream tmp = {0};
+    struct stream *rv = NULL;
+    unsigned int offset;
+    int format;
+    int reserved;
+    int x;
+    int y;
+    int cx;
+    int cy;
+    int lines;
+
+    if (surface_id != 0 || s_rem(in_s) != 15 ||
+            self->mm->egfx_flags != XRDP_EGFX_H264 ||
+            ci->capture_format != XRDP_nv12_709fr ||
+            ds->monitorCount > 1 || ds->session_width > 8192 ||
+            ds->session_height > 8192 || cmd->data == NULL ||
+            cmd->data_bytes < 4 || cmd->data_bytes > 16 * 64 * 64 * 4 ||
+            (cmd->data_bytes & 3) != 0 || cmd->cmd_bytes > 16 + 16 * 27 + 12)
+    {
+        return NULL;
+    }
+    in_uint8(in_s, format);
+    in_uint32_le(in_s, offset);
+    in_uint16_le(in_s, reserved);
+    in_uint16_le(in_s, x);
+    in_uint16_le(in_s, y);
+    in_uint16_le(in_s, cx);
+    in_uint16_le(in_s, cy);
+    if (format != XR_PIXEL_FORMAT_XRGB_8888 || reserved != 0 ||
+            cx < 1 || cx > 64 || cy < 1 || cy > 64 ||
+            (unsigned int)(x + cx) > ds->session_width ||
+            (unsigned int)(y + cy) > ds->session_height ||
+            (offset & 3) != 0 || offset > (unsigned int)cmd->data_bytes ||
+            (unsigned int)(cx * cy * 4) > (unsigned int)cmd->data_bytes - offset)
+    {
+        return NULL;
+    }
+    if (ds->monitorCount == 1)
+    {
+        const struct monitor_info *mi = ds->minfo_wm;
+
+        if (mi->left != 0 || mi->top != 0 ||
+                mi->right != (int)ds->session_width - 1 ||
+                mi->bottom != (int)ds->session_height - 1)
+        {
+            return NULL;
+        }
+    }
+
+    /* libxrdp_planar_compress needs eight 4 KiB scratch planes. */
+    out.size = tmp.size = 32 * 1024;
+    out.data = g_new(char, out.size + tmp.size);
+    if (out.data == NULL)
+    {
+        return NULL;
+    }
+    out.p = out.data;
+    tmp.p = tmp.data = out.data + out.size;
+    lines = libxrdp_planar_compress(cmd->data + offset, cx, cy, &out, 32,
+                                    out.size, cy - 1, &tmp, 0,
+                                    0x10 | 0x20); /* RLE, no alpha */
+    if (lines == cy && out.p > out.data && s_rem_out(&out) >= 0)
+    {
+        rect.x1 = x;
+        rect.y1 = y;
+        rect.x2 = x + cx;
+        rect.y2 = y + cy;
+        rv = xrdp_egfx_wire_to_surface1(bulk, surface_id,
+                                        XR_RDPGFX_CODECID_PLANAR, format,
+                                        &rect, out.data, (int)(out.p - out.data));
+    }
+    g_free(out.data);
+    return rv;
+}
+#endif
+
 /*****************************************************************************/
 static struct stream *
 gfx_wiretosurface1(struct xrdp_encoder *self,
@@ -843,6 +936,17 @@ gfx_wiretosurface1(struct xrdp_encoder *self,
     int mon_index;
     int connection_type;
 
+    if (!s_check_rem(in_s, 11))
+    {
+        return NULL;
+    }
+    in_uint16_le(in_s, surface_id);
+    in_uint16_le(in_s, codec_id);
+    if (codec_id == XR_RDPGFX_CODECID_PLANAR)
+    {
+        return gfx_planar_tile(self, bulk, in_s, enc_gfx_cmd, surface_id);
+    }
+
     connection_type = self->mm->wm->client_info->mcs_connection_type;
 
     s = &ls;
@@ -854,13 +958,6 @@ gfx_wiretosurface1(struct xrdp_encoder *self,
         return NULL;
     }
     s->p = s->data;
-    if (!s_check_rem(in_s, 11))
-    {
-        g_free(s->data);
-        return NULL;
-    }
-    in_uint16_le(in_s, surface_id);
-    in_uint16_le(in_s, codec_id);
     if (codec_id == XR_RDPGFX_CODECID_AVC420 &&
             (self->mm->egfx_flags & XRDP_EGFX_AV1) != 0)
     {

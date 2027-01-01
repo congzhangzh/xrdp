@@ -52,6 +52,7 @@
 #include "xrdp_constants.h"
 
 /* Codec and pixel format of WIRETOSURFACE_1 (MS-RDPEGFX) */
+#define GFX_CODECID_PLANAR 0x000A
 #define GFX_CODECID_AVC420 0x000B
 #define GFX_PIXEL_FORMAT_XRGB_8888 0x20
 
@@ -70,6 +71,7 @@ wlup_gfx_init(struct wlup *v, const struct xrdp_client_info *ci)
                    ci->capture_format == XRDP_yuv444_709fr);
     /* AV1 in 4:4:4: xrdp asks for full colour resolution */
     v->gfx_yuv444 = ci->capture_format == XRDP_yuv444_709fr;
+    memset(&v->refine, 0, sizeof(v->refine));
     v->gfx_frame_id = 0;
     v->gfx_frame_acked = 0;
     v->gfx_num_damage = 0;
@@ -352,6 +354,249 @@ out_damage_rects(struct wlup *v, struct stream *s,
 }
 
 /******************************************************************************/
+/* Both codecs use the same encoder FIFO, frame sequence and ack window.
+ * Never call the window manager's synchronous bitmap sender from wlup. */
+static void
+begin_frame(struct wlup *v, struct stream *s)
+{
+    out_uint16_le(s, GFX_CMDID_STARTFRAME);
+    out_uint16_le(s, 0);
+    out_uint32_le(s, 16);
+    out_uint32_le(s, v->gfx_frame_id + 1);
+    out_uint32_le(s, 0);
+}
+
+/* server_egfx_cmd takes ownership of the mapping, including on failure. */
+static int
+submit_frame(struct wlup *v, struct stream *s, uint8_t *data, int bytes)
+{
+    int rv;
+
+    out_uint16_le(s, GFX_CMDID_ENDFRAME);
+    out_uint16_le(s, 0);
+    out_uint32_le(s, 12);
+    out_uint32_le(s, v->gfx_frame_id + 1);
+    s_mark_end(s);
+    rv = v->server_egfx_cmd(v, s->data, (int)(s->end - s->data),
+                            (char *)data, bytes);
+    free_stream(s);
+    if (rv == 0)
+    {
+        ++v->gfx_frame_id;
+        v->gfx_sent_time = g_get_elapsed_ms();
+    }
+    return rv;
+}
+
+#define REFINE_IDLE_MS 350
+#define REFINE_MAX_TILES 16
+#define REFINE_TILE 64
+#define REFINE_COMMAND_BYTES 27
+
+static int
+can_refine(const struct wlup *v)
+{
+    const struct display_size_description *ds;
+
+    if (!v->gfx_planar_refine || !v->gfx_h264 || v->gfx_yuv444 ||
+            v->backend != WLUP_BACKEND_KWIN ||
+            v->client_info == NULL || v->gfx_shadow != NULL ||
+            v->client_info->capture_format != XRDP_nv12_709fr ||
+            !wlup_can_paint(v) || v->resize_pending ||
+            v->buffer_width < 1 || v->buffer_width > 8192 ||
+            v->buffer_height < 1 || v->buffer_height > 8192 ||
+            v->server_width != v->buffer_width || v->server_height != v->buffer_height ||
+            v->pixels_size != (size_t)v->buffer_width * v->buffer_height * 4)
+    {
+        return 0;
+    }
+    ds = &v->client_info->display_sizes;
+    return ds->session_width == (unsigned int)v->buffer_width &&
+           ds->session_height == (unsigned int)v->buffer_height &&
+           (ds->monitorCount == 0 ||
+            (ds->monitorCount == 1 && ds->minfo_wm[0].left == 0 &&
+             ds->minfo_wm[0].top == 0 && ds->minfo_wm[0].right == v->buffer_width - 1 &&
+             ds->minfo_wm[0].bottom == v->buffer_height - 1));
+}
+
+/* Cover the one-pixel border added by out_RFX_AVC420_METABLOCK().
+ * A blinking caret must not postpone unrelated parts of the desktop. */
+static void
+remember_tiles(struct wlup *v)
+{
+    const int cols = (v->buffer_width + REFINE_TILE - 1) / REFINE_TILE;
+    const unsigned int now = v->gfx_sent_time;
+    int i;
+
+    for (i = 0; i < v->gfx_num_damage; ++i)
+    {
+        const short *d = v->gfx_damage + 4 * i;
+        int x0 = MAX(0, d[0] - 1) / REFINE_TILE;
+        int y0 = MAX(0, d[1] - 1) / REFINE_TILE;
+        int x1 = MIN(v->buffer_width - 1, d[0] + d[2]) / REFINE_TILE;
+        int y1 = MIN(v->buffer_height - 1, d[1] + d[3]) / REFINE_TILE;
+        int y;
+
+        for (y = y0; y <= y1; ++y)
+        {
+            int x;
+
+            for (x = x0; x <= x1; ++x)
+            {
+                unsigned int *stamp = &v->refine.changed[y * cols + x];
+                if (*stamp == 0)
+                {
+                    ++v->refine.pending;
+                }
+                /* Reserve zero for a clean tile, even at timer wrap. */
+                *stamp = now ? now : (unsigned int) -1;
+            }
+        }
+    }
+}
+
+/* Return the time until a batch is ready, or -1 for no work. When
+ * requested, collect due tiles in circular order. While other parts
+ * of the screen are moving, allow one tile per 64 ms, not a full batch. */
+static int
+next_tiles(struct wlup *v, int *ids, int *count)
+{
+    unsigned int now = g_get_elapsed_ms();
+    unsigned int elapsed = now - v->refine.last;
+    int active = now - v->refine.last_avc < 80;
+    int interval = active ? 64 : 8;
+    int n = 0;
+    int wait = -1;
+    int cols;
+    int total;
+    int i;
+
+    if (v->refine.pending == 0 || !can_refine(v) || !wlup_wants_frames(v))
+    {
+        return -1;
+    }
+    cols = (v->buffer_width + REFINE_TILE - 1) / REFINE_TILE;
+    total = cols * ((v->buffer_height + REFINE_TILE - 1) / REFINE_TILE);
+    for (i = 0; i < total; ++i)
+    {
+        int id = (v->refine.cursor + i) % total;
+        unsigned int stamp = v->refine.changed[id];
+
+        if (stamp != 0)
+        {
+            unsigned int age = now - stamp;
+            int left = age >= REFINE_IDLE_MS ? 0 : (int)(REFINE_IDLE_MS - age);
+
+            if (wait < 0 || left < wait)
+            {
+                wait = left;
+            }
+            if (left == 0)
+            {
+                if (ids == NULL)
+                {
+                    break;
+                }
+                ids[n++] = id;
+                if (active || n == REFINE_MAX_TILES)
+                {
+                    break;
+                }
+            }
+        }
+    }
+    if (count != NULL)
+    {
+        *count = n;
+    }
+    if (wait >= 0 && elapsed < (unsigned int)interval)
+    {
+        wait = MAX(wait, interval - (int)elapsed);
+    }
+    return wait;
+}
+
+/* Snapshot only the selected tiles, bottom-up, at most 256 KiB. */
+static int
+send_tiles(struct wlup *v)
+{
+    int ids[REFINE_MAX_TILES];
+    int count = 0;
+    int cols;
+    int bytes;
+    int offset = 0;
+    int i;
+    uint8_t *data;
+    struct stream *s;
+
+    if (next_tiles(v, ids, &count) != 0 || count == 0)
+    {
+        return 0;
+    }
+    cols = (v->buffer_width + REFINE_TILE - 1) / REFINE_TILE;
+    bytes = 0;
+    for (i = 0; i < count; ++i)
+    {
+        int x = ids[i] % cols * REFINE_TILE;
+        int y = ids[i] / cols * REFINE_TILE;
+
+        bytes += MIN(REFINE_TILE, v->buffer_width - x) *
+                 MIN(REFINE_TILE, v->buffer_height - y) * 4;
+    }
+    data = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (data == MAP_FAILED)
+    {
+        LOG(LOG_LEVEL_ERROR, "wlup: cannot allocate refinement batch");
+        return 1;
+    }
+    make_stream(s);
+    init_stream(s, 16 + count * REFINE_COMMAND_BYTES + 12);
+    begin_frame(v, s);
+    for (i = 0; i < count; ++i)
+    {
+        int x = ids[i] % cols * REFINE_TILE;
+        int y = ids[i] / cols * REFINE_TILE;
+        int cx = MIN(REFINE_TILE, v->buffer_width - x);
+        int cy = MIN(REFINE_TILE, v->buffer_height - y);
+        int row;
+
+        out_uint16_le(s, GFX_CMDID_WIRETOSURFACE_1);
+        out_uint16_le(s, 0);
+        out_uint32_le(s, REFINE_COMMAND_BYTES);
+        out_uint16_le(s, 0); /* single surface */
+        out_uint16_le(s, GFX_CODECID_PLANAR);
+        out_uint8(s, GFX_PIXEL_FORMAT_XRGB_8888);
+        out_uint32_le(s, offset);
+        out_uint16_le(s, 0); /* not an AVC rectangle list */
+        out_uint16_le(s, x);
+        out_uint16_le(s, y);
+        out_uint16_le(s, cx);
+        out_uint16_le(s, cy);
+        for (row = y + cy - 1; row >= y; --row)
+        {
+            memcpy(data + offset, v->pixels + (row * v->buffer_width + x) * 4,
+                   cx * 4);
+            offset += cx * 4;
+        }
+    }
+    if (submit_frame(v, s, data, bytes) != 0)
+    {
+        LOG(LOG_LEVEL_ERROR, "wlup: cannot submit refinement batch");
+        return 1;
+    }
+    for (i = 0; i < count; ++i)
+    {
+        v->refine.changed[ids[i]] = 0;
+        --v->refine.pending;
+    }
+    v->refine.cursor = ids[count - 1] + 1;
+    v->refine.last = v->gfx_sent_time;
+    return 0;
+}
+
+/******************************************************************************/
+
 /* Sends one monitor's damage as a frame of its own, as xorgxrdp does: the
  * encoder keeps an H.264 stream per monitor. Sets *sent if a frame went
  * out. return error */
@@ -416,17 +661,7 @@ send_monitor_frame(struct wlup *v, const struct gfx_monitor *m, int *sent)
     end_bytes = 8 + 4;
     make_stream(s);
     init_stream(s, start_bytes + w2s_bytes + end_bytes);
-    ++v->gfx_frame_id;
-    LOG(LOG_LEVEL_DEBUG, "wlup: H.264 frame %d, monitor %d (%dx%d at %d,%d), "
-        "%d damage rects", v->gfx_frame_id, m->index, m->width, m->height,
-        m->x, m->y, num_d);
-
-    out_uint16_le(s, GFX_CMDID_STARTFRAME);
-    out_uint16_le(s, 0); /* flags */
-    out_uint32_le(s, start_bytes);
-    out_uint32_le(s, v->gfx_frame_id);
-    out_uint32_le(s, 0); /* time stamp */
-
+    begin_frame(v, s);
     out_uint16_le(s, GFX_CMDID_WIRETOSURFACE_1);
     out_uint16_le(s, 0); /* flags */
     out_uint32_le(s, w2s_bytes);
@@ -444,17 +679,17 @@ send_monitor_frame(struct wlup *v, const struct gfx_monitor *m, int *sent)
     out_uint16_le(s, m->width);
     out_uint16_le(s, m->height);
 
-    out_uint16_le(s, GFX_CMDID_ENDFRAME);
-    out_uint16_le(s, 0); /* flags */
-    out_uint32_le(s, end_bytes);
-    out_uint32_le(s, v->gfx_frame_id);
-    s_mark_end(s);
-
-    /* xrdp owns the mapping from here on, and unmaps it */
-    rv = v->server_egfx_cmd(v, s->data, (int)(s->end - s->data),
-                            (char *)data, data_bytes);
-    free_stream(s);
-    *sent = 1;
+    rv = submit_frame(v, s, data, data_bytes);
+    if (rv == 0)
+    {
+        *sent = 1;
+        if (can_refine(v) && m->index == 0 && m->x == 0 && m->y == 0 &&
+                m->width == v->buffer_width && m->height == v->buffer_height)
+        {
+            v->refine.last_avc = v->gfx_sent_time;
+            remember_tiles(v);
+        }
+    }
     return rv;
 }
 
@@ -497,15 +732,10 @@ send_frame(struct wlup *v)
     /* Damage outside every monitor (between them) is dropped too */
     v->gfx_num_damage = 0;
     v->gfx_damage_overflow = 0;
-    if (sent)
+    if (sent && first)
     {
-        /* The next update waits for the ack of the last frame */
-        v->gfx_sent_time = g_get_elapsed_ms();
-        if (first)
-        {
-            LOG(LOG_LEVEL_INFO, "wlup: first H.264 frames sent, %d monitor%s",
-                num_mons, num_mons == 1 ? "" : "s");
-        }
+        LOG(LOG_LEVEL_INFO, "wlup: first H.264 frames sent, %d monitor%s",
+            num_mons, num_mons == 1 ? "" : "s");
     }
     return rv;
 }
@@ -514,7 +744,8 @@ send_frame(struct wlup *v)
 int
 wlup_gfx_poll(struct wlup *v)
 {
-    if (!v->gfx_h264 || v->gfx_num_damage == 0 || v->pixels == NULL)
+    if (!v->gfx_h264 || !wlup_can_paint(v) ||
+            (v->gfx_num_damage == 0 && v->refine.pending == 0))
     {
         return 0;
     }
@@ -531,7 +762,8 @@ wlup_gfx_poll(struct wlup *v)
             "sending the next one anyway", v->gfx_frame_id, waited);
         v->gfx_frame_acked = v->gfx_frame_id;
     }
-    return send_frame(v);
+    /* Never put a refinement ahead of new AVC damage. */
+    return v->gfx_num_damage ? send_frame(v) : send_tiles(v);
 }
 
 /******************************************************************************/
@@ -550,6 +782,7 @@ wlup_gfx_frame_ack(struct wlup *v, int frame_id)
 void
 wlup_gfx_reset(struct wlup *v)
 {
+    memset(&v->refine, 0, sizeof(v->refine));
     v->gfx_frame_acked = v->gfx_frame_id;
     v->gfx_num_damage = 0;
     v->gfx_damage_overflow = 0;
@@ -561,13 +794,29 @@ wlup_gfx_get_timeout(struct wlup *v, int *timeout)
 {
     int left;
 
-    if (!v->gfx_h264 || v->gfx_num_damage == 0 ||
-            v->gfx_frame_acked >= v->gfx_frame_id)
+    if (!v->gfx_h264 || !wlup_can_paint(v))
     {
         return;
     }
-    left = WLUP_ACK_TIMEOUT_MS - (int)(g_get_elapsed_ms() - v->gfx_sent_time);
-    left = MAX(left, 0);
+    left = v->gfx_num_damage ? 0 : next_tiles(v, NULL, NULL);
+    if (left < 0)
+    {
+        return;
+    }
+    if (v->gfx_frame_acked < v->gfx_frame_id)
+    {
+        unsigned int waited = g_get_elapsed_ms() - v->gfx_sent_time;
+
+        if (waited < WLUP_ACK_TIMEOUT_MS)
+        {
+            left = MAX(left, (int)(WLUP_ACK_TIMEOUT_MS - waited));
+        }
+    }
+    else if (v->gfx_num_damage)
+    {
+        /* Ready AVC damage is flushed by the normal poll in this cycle. */
+        return;
+    }
     if (*timeout < 0 || *timeout > left)
     {
         *timeout = left;

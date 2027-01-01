@@ -297,6 +297,44 @@ START_TEST(test_resize_in_progress)
 }
 END_TEST
 
+START_TEST(test_first_picture_resize)
+{
+    int in_progress = 0;
+    mock.resize_rv = 1;
+    v->awaiting_picture = 1;
+    v->mod_server_monitor_resize(v, 80, 60, 1, NULL, &in_progress);
+    ck_assert_int_eq(in_progress, 1);
+    wlup_resize_finished(v);
+    ck_assert_int_eq(server.resize_dones, 1);
+    v->mod_server_monitor_full_invalidate(v, 80, 60);
+    v->mod_event(v, WM_INVALIDATE, 0, (64 << 16) | 48, 0, 0);
+    v->mod_suppress_output(v, 1, 0, 0, 0, 0);
+    v->mod_suppress_output(v, 0, 0, 0, 80, 60);
+    ck_assert_int_eq(server.paints, 0);
+    ck_assert_int_eq(v->need_full_paint, 1);
+    v->awaiting_picture = 0;
+    v->mod_server_monitor_full_invalidate(v, 80, 60);
+    ck_assert_int_eq(server.paints, 1);
+    ck_assert_int_eq(server.last_paint_cx, 64);
+    ck_assert_int_eq(server.last_paint_cy, 48);
+}
+END_TEST
+
+START_TEST(test_first_picture_reconnect)
+{
+    v->mod_end(v);
+    ck_assert_ptr_null(v->pixels);
+    ck_assert_int_eq(v->mod_connect(v, -1), 0);
+    ck_assert_int_eq(mock.connects, 2);
+    v->awaiting_picture = 1;
+    v->mod_server_monitor_full_invalidate(v, 64, 48);
+    ck_assert_int_eq(server.paints, 0);
+    v->awaiting_picture = 0;
+    v->mod_server_monitor_full_invalidate(v, 64, 48);
+    ck_assert_int_eq(server.paints, 1);
+}
+END_TEST
+
 START_TEST(test_resize_unsupported)
 {
     int in_progress = -1;
@@ -341,6 +379,8 @@ make_suite_wlup_core(void)
     tcase_add_test(tc, test_key_is_evdev);
     tcase_add_test(tc, test_mouse_is_forwarded);
     tcase_add_test(tc, test_resize_in_progress);
+    tcase_add_test(tc, test_first_picture_resize);
+    tcase_add_test(tc, test_first_picture_reconnect);
     tcase_add_test(tc, test_resize_unsupported);
     tcase_add_test(tc, test_resize_to_same_size);
     suite_add_tcase(s, tc);

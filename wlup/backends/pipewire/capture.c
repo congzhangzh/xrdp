@@ -386,6 +386,7 @@ on_process(void *data)
         h = (struct spa_meta_header *)
             spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*h));
         if ((h != NULL && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) ||
+                (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) ||
                 d->data == NULL || d->chunk->size == 0 || v->pixels == NULL)
         {
             /* No picture in this buffer (e.g. only the cursor changed) */
@@ -396,9 +397,15 @@ on_process(void *data)
         stride = d->chunk->stride != 0 ? d->chunk->stride : c->width * 4;
 
         dm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
-        if (dm == NULL || full)
+        if (dm == NULL || full || v->awaiting_picture)
         {
             copy_region(v, src, stride, 0, 0, c->width, c->height);
+            v->awaiting_picture = 0;
+            /* Resume will repaint the entire copy if output is suppressed. */
+            if (v->suppress_output)
+            {
+                v->need_full_paint = 0;
+            }
             full = 1;
         }
         else
@@ -451,6 +458,11 @@ on_process(void *data)
         pw_stream_queue_buffer(c->stream, pb);
     }
 
+    /* Keep the full paint pending until we have copied a picture. */
+    if (!wlup_can_paint(v))
+    {
+        return;
+    }
     if (full)
     {
         LOG(LOG_LEVEL_DEBUG, "wlup: damage: all");
@@ -472,7 +484,7 @@ on_process(void *data)
         LOG(LOG_LEVEL_DEBUG, "wlup: detected damage: %d rects in "
             "%d,%d-%d,%d", num_rects, x1, y1, x2, y2);
     }
-    if (v->suppress_output || (!full && num_rects == 0))
+    if (!full && num_rects == 0)
     {
         return;
     }
@@ -512,17 +524,38 @@ on_process(void *data)
 }
 
 /******************************************************************************/
-/* Our desktop copy, an anonymous mapping so wlup's free_buffer() can
- * release it like a Wayland shm buffer. return error */
+/* Discard pending PipeWire and GFX damage with the old desktop.
+ * Frame acknowledgements remain valid across the format change. */
+static void
+discard_picture(struct wlup_pwc *c)
+{
+    struct wlup *v = c->v;
+
+    v->awaiting_picture = 1;
+    v->need_full_paint = 1;
+    memset(&v->refine, 0, sizeof(v->refine));
+    v->gfx_num_damage = 0;
+    v->gfx_damage_overflow = 0;
+    c->num_held = 0;
+    c->held_box = 0;
+    c->width = 0;
+    c->height = 0;
+    if (v->pixels != NULL)
+    {
+        munmap(v->pixels, v->pixels_size);
+        v->pixels = NULL;
+    }
+    v->pixels_size = 0;
+    v->buffer_width = 0;
+    v->buffer_height = 0;
+}
+
+/* This stream owns the desktop copy. Paint only after a full copy. */
 static int
 alloc_pixels(struct wlup *v, int width, int height)
 {
     size_t size = (size_t)width * height * 4;
 
-    if (v->pixels != NULL)
-    {
-        munmap(v->pixels, v->pixels_size);
-    }
     v->pixels = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (v->pixels == MAP_FAILED)
@@ -533,7 +566,6 @@ alloc_pixels(struct wlup *v, int width, int height)
     v->pixels_size = size;
     v->buffer_width = width;
     v->buffer_height = height;
-    v->need_full_paint = 1;
     return 0;
 }
 
@@ -549,11 +581,19 @@ on_param_changed(void *data, uint32_t id, const struct spa_pod *param)
     const struct spa_pod *params[4];
     int stride;
 
-    if (param == NULL || id != SPA_PARAM_Format)
+    if (id != SPA_PARAM_Format)
     {
         return;
     }
-    if (spa_format_video_raw_parse(param, &info) < 0)
+    discard_picture(c);
+    if (param == NULL)
+    {
+        return;
+    }
+    memset(&info, 0, sizeof(info));
+    if (spa_format_video_raw_parse(param, &info) < 0 ||
+            info.size.width == 0 || info.size.height == 0 ||
+            info.size.width > 8192 || info.size.height > 8192)
     {
         LOG(LOG_LEVEL_ERROR, "wlup/%s: cannot parse the stream format",
             c->who);
@@ -711,6 +751,7 @@ wlup_pwc_connect(struct wlup *v, const char *who, uint32_t node_id,
     }
     c = (struct wlup_pwc *)g_malloc(sizeof(struct wlup_pwc), 1);
     c->v = v;
+    discard_picture(c);
     c->who = who;
     c->loop = pw_loop_new(NULL);
     c->context = pw_context_new(c->loop, NULL, 0);
@@ -787,6 +828,8 @@ wlup_pwc_destroy(struct wlup_pwc *c)
     {
         pw_loop_destroy(c->loop);
     }
+    discard_picture(c);
+    c->v->awaiting_picture = 0;
     g_free(c);
 }
 
@@ -831,7 +874,7 @@ wlup_pwc_frames_wanted(struct wlup_pwc *c)
     struct wlup *v = c->v;
     int i;
 
-    if (c->num_held == 0 || !wlup_wants_frames(v))
+    if (c->num_held == 0 || !wlup_can_paint(v) || !wlup_wants_frames(v))
     {
         return;
     }
