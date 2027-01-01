@@ -37,3 +37,17 @@ test_wlup_LDADD = \
     $(top_builddir)/wlup/wlup_clip.lo \
     $(top_builddir)/common/libcommon.la \
     @CHECK_LIBS@
+
+# The test includes capture.c with a local buffer queue. It needs the
+# PipeWire headers and library but never connects to a server.
+if XRDP_WLUP_KWIN
+test_wlup_SOURCES += test_wlup_pipewire.c
+test_wlup_CFLAGS += $(WLUP_KWIN_CFLAGS)
+test_wlup_LDADD += $(WLUP_KWIN_LIBS)
+else
+if XRDP_WLUP_MUTTER
+test_wlup_SOURCES += test_wlup_pipewire.c
+test_wlup_CFLAGS += $(WLUP_MUTTER_CFLAGS)
+test_wlup_LDADD += $(WLUP_MUTTER_LIBS)
+endif
+endif

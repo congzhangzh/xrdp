@@ -100,11 +100,34 @@ copy_region(struct wlup *v, const uint8_t *src, int src_stride,
 
 /******************************************************************************/
 #define DETECT_TILE 64
+#define CAPTURE_MAX_DIM 8192
+#define CAPTURE_MAX_TILES ((CAPTURE_MAX_DIM + DETECT_TILE - 1) / DETECT_TILE)
+
+/* One bit per tile, local to a single on_process() call. */
+struct damage_map
+{
+    uint8_t rows[CAPTURE_MAX_TILES][(CAPTURE_MAX_TILES + 7) / 8];
+    int changed;
+};
 
 /* Adds a rect to a damage list; returns 1 if the list is full */
 static int
 add_rect(short *rects, int *num_rects, int x, int y, int cx, int cy)
 {
+    int i;
+
+    /* Only extend a run directly above with exactly the same span.
+     * Check before counting a new rectangle, even at the limit. */
+    for (i = *num_rects - 1; i >= 0; --i)
+    {
+        short *r = rects + i * 4;
+
+        if (r[0] == x && r[2] == cx && r[1] + r[3] == y)
+        {
+            r[3] += cy;
+            return 0;
+        }
+    }
     if (*num_rects >= WLUP_MAX_DAMAGE)
     {
         return 1;
@@ -117,28 +140,50 @@ add_rect(short *rects, int *num_rects, int x, int y, int cx, int cy)
     return 0;
 }
 
-/* Finds what changed by comparing a PipeWire buffer with our desktop copy
- * in tiles, and copies the tiles that differ. Mutter's damage metadata
- * can't be trusted: now and then a buffer carries a change outside its
- * damage, and nothing later repaints it. Each run of changed tiles in a
- * tile row adds one rect. Returns 1 when the rects did not fit (all tiles
- * are still copied) */
-static int
-detect_damage(struct wlup *v, const uint8_t *src, int src_stride,
-              int width, int height, short *rects, int *num_rects)
+/* Compare and copy every buffer in order. Damage metadata is diagnostic
+ * only: Mutter can change pixels outside the reported rectangles. */
+static void
+detect_damage(struct wlup_pwc *c, const uint8_t *src, int src_stride,
+              struct spa_meta *dm, struct damage_map *map)
 {
+    struct wlup *v = c->v;
     int dst_stride = v->buffer_width * 4;
-    int overflow = 0;
+    int width = MIN(c->width, v->buffer_width);
+    int height = MIN(c->height, v->buffer_height);
+    int outside_logged = 0;
     int tx;
     int ty;
     int row;
+    struct spa_meta_region *r;
+    int mx1 = c->width;
+    int my1 = c->height;
+    int mx2 = 0;
+    int my2 = 0;
 
-    width = MIN(width, v->buffer_width);
-    height = MIN(height, v->buffer_height);
+    /* The compositor's damage, only to log it */
+    spa_meta_for_each(r, dm)
+    {
+        if (!spa_meta_region_is_valid(r))
+        {
+            break;
+        }
+        mx1 = MIN(mx1, r->region.position.x);
+        my1 = MIN(my1, r->region.position.y);
+        mx2 = MAX(mx2, r->region.position.x +
+                  (int)r->region.size.width);
+        my2 = MAX(my2, r->region.position.y +
+                  (int)r->region.size.height);
+    }
+    if (mx2 > mx1)
+    {
+        LOG(LOG_LEVEL_DEBUG, "wlup: %s damage in %d,%d-%d,%d",
+            c->who, mx1, my1, mx2, my2);
+    }
+
     for (ty = 0; ty < height; ty += DETECT_TILE)
     {
         int th = MIN(DETECT_TILE, height - ty);
-        int run_x = -1;
+        int start = -1;
 
         for (tx = 0; tx < width; tx += DETECT_TILE)
         {
@@ -153,7 +198,57 @@ detect_damage(struct wlup *v, const uint8_t *src, int src_stride,
             }
             if (dirty)
             {
-                copy_region(v, src, src_stride, tx, ty, tw, th);
+                int col = tx / DETECT_TILE;
+
+                if (start < 0)
+                {
+                    start = tx;
+                }
+                map->rows[ty / DETECT_TILE][col / 8] |= 1U << (col % 8);
+                map->changed = 1;
+                if (!outside_logged && (tx + tw <= mx1 || tx >= mx2 ||
+                                        ty + th <= my1 || ty >= my2))
+                {
+                    LOG(LOG_LEVEL_DEBUG, "wlup: changed %d,%d %dx%d is "
+                        "outside %s's damage", tx, ty, tw, th, c->who);
+                    outside_logged = 1;
+                }
+            }
+            else if (start >= 0)
+            {
+                copy_region(v, src, src_stride, start, ty, tx - start, th);
+                start = -1;
+            }
+        }
+        /* Copy contiguous dirty tiles with one memcpy per scanline. */
+        if (start >= 0)
+        {
+            copy_region(v, src, src_stride, start, ty, width - start, th);
+        }
+    }
+}
+
+/* Emit the union once, after draining the stream. If the merged runs
+ * still do not fit, the caller paints the complete desktop copy. */
+static int
+collect_damage(const struct damage_map *map, int width, int height,
+               short *rects, int *num_rects)
+{
+    int ty;
+    int tx;
+
+    for (ty = 0; ty < height; ty += DETECT_TILE)
+    {
+        const uint8_t *bits = map->rows[ty / DETECT_TILE];
+        int th = MIN(DETECT_TILE, height - ty);
+        int run_x = -1;
+
+        for (tx = 0; tx < width; tx += DETECT_TILE)
+        {
+            int col = tx / DETECT_TILE;
+
+            if (bits[col / 8] & (1U << (col % 8)))
+            {
                 if (run_x < 0)
                 {
                     run_x = tx;
@@ -161,19 +256,20 @@ detect_damage(struct wlup *v, const uint8_t *src, int src_stride,
             }
             else if (run_x >= 0)
             {
-                overflow |= add_rect(rects, num_rects, run_x, ty,
-                                     tx - run_x, th);
+                if (add_rect(rects, num_rects, run_x, ty, tx - run_x, th))
+                {
+                    return 1;
+                }
                 run_x = -1;
             }
         }
-        if (run_x >= 0)
+        if (run_x >= 0 && add_rect(rects, num_rects, run_x, ty,
+                                   width - run_x, th))
         {
-            /* The run reaches the right edge */
-            overflow |= add_rect(rects, num_rects, run_x, ty,
-                                 width - run_x, th);
+            return 1;
         }
     }
-    return overflow;
+    return 0;
 }
 
 /******************************************************************************/
@@ -368,7 +464,7 @@ on_process(void *data)
     short rects[WLUP_MAX_DAMAGE * 4];
     int num_rects = 0;
     int full = v->need_full_paint;
-    int first;
+    struct damage_map map = {0};
     int i;
 
     /* Take every queued buffer, so no damage is lost when frames
@@ -386,6 +482,7 @@ on_process(void *data)
         h = (struct spa_meta_header *)
             spa_buffer_find_meta_data(buf, SPA_META_Header, sizeof(*h));
         if ((h != NULL && (h->flags & SPA_META_HEADER_FLAG_CORRUPTED)) ||
+                (d->chunk->flags & SPA_CHUNK_FLAG_CORRUPTED) ||
                 d->data == NULL || d->chunk->size == 0 || v->pixels == NULL)
         {
             /* No picture in this buffer (e.g. only the cursor changed) */
@@ -396,61 +493,34 @@ on_process(void *data)
         stride = d->chunk->stride != 0 ? d->chunk->stride : c->width * 4;
 
         dm = spa_buffer_find_meta(buf, SPA_META_VideoDamage);
-        if (dm == NULL || full)
+        if (dm == NULL || full || v->awaiting_picture)
         {
             copy_region(v, src, stride, 0, 0, c->width, c->height);
+            v->awaiting_picture = 0;
+            /* Resume will repaint the entire copy if output is suppressed. */
+            if (v->suppress_output)
+            {
+                v->need_full_paint = 0;
+            }
             full = 1;
         }
         else
         {
-            struct spa_meta_region *r;
-            int mx1 = c->width;
-            int my1 = c->height;
-            int mx2 = 0;
-            int my2 = 0;
-
-            /* The compositor's damage, only to log it */
-            spa_meta_for_each(r, dm)
-            {
-                if (!spa_meta_region_is_valid(r))
-                {
-                    break;
-                }
-                mx1 = MIN(mx1, r->region.position.x);
-                my1 = MIN(my1, r->region.position.y);
-                mx2 = MAX(mx2, r->region.position.x +
-                          (int)r->region.size.width);
-                my2 = MAX(my2, r->region.position.y +
-                          (int)r->region.size.height);
-            }
-            if (mx2 > mx1)
-            {
-                LOG(LOG_LEVEL_DEBUG, "wlup: %s damage in %d,%d-%d,%d",
-                    c->who, mx1, my1, mx2, my2);
-            }
-            first = num_rects;
-            if (detect_damage(v, src, stride, c->width, c->height,
-                              rects, &num_rects))
-            {
-                full = 1;
-            }
-            for (i = first; i < num_rects; ++i)
-            {
-                if (rects[i * 4] + rects[i * 4 + 2] <= mx1 ||
-                        rects[i * 4] >= mx2 ||
-                        rects[i * 4 + 1] + rects[i * 4 + 3] <= my1 ||
-                        rects[i * 4 + 1] >= my2)
-                {
-                    LOG(LOG_LEVEL_DEBUG, "wlup: changed %d,%d %dx%d is "
-                        "outside %s's damage", rects[i * 4],
-                        rects[i * 4 + 1], rects[i * 4 + 2], rects[i * 4 + 3],
-                        c->who);
-                }
-            }
+            detect_damage(c, src, stride, dm, &map);
         }
         pw_stream_queue_buffer(c->stream, pb);
     }
 
+    /* Keep the full paint pending until we have copied a picture. */
+    if (!wlup_can_paint(v))
+    {
+        return;
+    }
+    if (!full && map.changed)
+    {
+        full = collect_damage(&map, MIN(c->width, v->buffer_width),
+                              MIN(c->height, v->buffer_height), rects, &num_rects);
+    }
     if (full)
     {
         LOG(LOG_LEVEL_DEBUG, "wlup: damage: all");
@@ -472,7 +542,7 @@ on_process(void *data)
         LOG(LOG_LEVEL_DEBUG, "wlup: detected damage: %d rects in "
             "%d,%d-%d,%d", num_rects, x1, y1, x2, y2);
     }
-    if (v->suppress_output || (!full && num_rects == 0))
+    if (!full && num_rects == 0)
     {
         return;
     }
@@ -512,17 +582,37 @@ on_process(void *data)
 }
 
 /******************************************************************************/
-/* Our desktop copy, an anonymous mapping so wlup's free_buffer() can
- * release it like a Wayland shm buffer. return error */
+/* Discard pending PipeWire and GFX damage with the old desktop.
+ * Frame acknowledgements remain valid across the format change. */
+static void
+discard_picture(struct wlup_pwc *c)
+{
+    struct wlup *v = c->v;
+
+    v->awaiting_picture = 1;
+    v->need_full_paint = 1;
+    v->gfx_num_damage = 0;
+    v->gfx_damage_overflow = 0;
+    c->num_held = 0;
+    c->held_box = 0;
+    c->width = 0;
+    c->height = 0;
+    if (v->pixels != NULL)
+    {
+        munmap(v->pixels, v->pixels_size);
+        v->pixels = NULL;
+    }
+    v->pixels_size = 0;
+    v->buffer_width = 0;
+    v->buffer_height = 0;
+}
+
+/* This stream owns the desktop copy. Paint only after a full copy. */
 static int
 alloc_pixels(struct wlup *v, int width, int height)
 {
     size_t size = (size_t)width * height * 4;
 
-    if (v->pixels != NULL)
-    {
-        munmap(v->pixels, v->pixels_size);
-    }
     v->pixels = (char *)mmap(NULL, size, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (v->pixels == MAP_FAILED)
@@ -533,7 +623,6 @@ alloc_pixels(struct wlup *v, int width, int height)
     v->pixels_size = size;
     v->buffer_width = width;
     v->buffer_height = height;
-    v->need_full_paint = 1;
     return 0;
 }
 
@@ -549,11 +638,19 @@ on_param_changed(void *data, uint32_t id, const struct spa_pod *param)
     const struct spa_pod *params[4];
     int stride;
 
-    if (param == NULL || id != SPA_PARAM_Format)
+    if (id != SPA_PARAM_Format)
     {
         return;
     }
-    if (spa_format_video_raw_parse(param, &info) < 0)
+    discard_picture(c);
+    if (param == NULL)
+    {
+        return;
+    }
+    memset(&info, 0, sizeof(info));
+    if (spa_format_video_raw_parse(param, &info) < 0 ||
+            info.size.width == 0 || info.size.height == 0 ||
+            info.size.width > CAPTURE_MAX_DIM || info.size.height > CAPTURE_MAX_DIM)
     {
         LOG(LOG_LEVEL_ERROR, "wlup/%s: cannot parse the stream format",
             c->who);
@@ -674,7 +771,7 @@ build_enum_format(struct spa_pod_builder *b, int width, int height)
     struct spa_rectangle size = SPA_RECTANGLE((uint32_t)width,
                                 (uint32_t)height);
     struct spa_rectangle min_size = SPA_RECTANGLE(1, 1);
-    struct spa_rectangle max_size = SPA_RECTANGLE(8192, 8192);
+    struct spa_rectangle max_size = SPA_RECTANGLE(CAPTURE_MAX_DIM, CAPTURE_MAX_DIM);
     struct spa_fraction rate = SPA_FRACTION(0, 1);
     struct spa_fraction max_rate = SPA_FRACTION(60, 1);
     struct spa_fraction min_rate = SPA_FRACTION(1, 1);
@@ -711,6 +808,7 @@ wlup_pwc_connect(struct wlup *v, const char *who, uint32_t node_id,
     }
     c = (struct wlup_pwc *)g_malloc(sizeof(struct wlup_pwc), 1);
     c->v = v;
+    discard_picture(c);
     c->who = who;
     c->loop = pw_loop_new(NULL);
     c->context = pw_context_new(c->loop, NULL, 0);
@@ -787,6 +885,8 @@ wlup_pwc_destroy(struct wlup_pwc *c)
     {
         pw_loop_destroy(c->loop);
     }
+    discard_picture(c);
+    c->v->awaiting_picture = 0;
     g_free(c);
 }
 
@@ -831,7 +931,7 @@ wlup_pwc_frames_wanted(struct wlup_pwc *c)
     struct wlup *v = c->v;
     int i;
 
-    if (c->num_held == 0 || !wlup_wants_frames(v))
+    if (c->num_held == 0 || !wlup_can_paint(v) || !wlup_wants_frames(v))
     {
         return;
     }
