@@ -26,8 +26,9 @@
 #include "wlup.h"
 #include "test_wlup.h"
 
-/* Run the stream callback with one buffer and no PipeWire daemon. */
+/* Run the stream callback with up to two buffers and no PipeWire daemon. */
 static struct pw_buffer *pending;
+static struct pw_buffer *pending_next;
 static struct pw_buffer *in_flight;
 static int pointers;
 
@@ -36,7 +37,8 @@ dequeue_buffer(struct pw_stream *stream)
 {
     ck_assert_ptr_null(in_flight);
     in_flight = pending;
-    pending = NULL;
+    pending = pending_next;
+    pending_next = NULL;
     return in_flight;
 }
 
@@ -258,6 +260,235 @@ START_TEST(test_wait_for_first_picture)
 }
 END_TEST
 
+/*****************************************************************************/
+/* Two disjoint 34-row runs used to force a full paint. Also check two
+ * queued pictures touching the same or partially overlapping columns.
+ * No valid damage metadata, odd right edge and padded source stride. */
+START_TEST(test_stacked_runs)
+{
+    enum { W = 317, H = 2160, STRIDE = W * 4 + 16 };
+    static uint8_t pixels[2][H][STRIDE];
+    struct wlup *v = mock_module_create(W, H);
+    struct wlup_pwc c = {.v = v, .who = "test", .width = W, .height = H};
+    struct spa_chunk chunk = {.size = H * STRIDE, .stride = STRIDE};
+    struct spa_data planes[2] = {0};
+    struct spa_meta_region region = {0};
+    struct spa_meta meta = {SPA_META_VideoDamage, sizeof(region), &region};
+    struct spa_buffer buf[2] = {0};
+    struct pw_buffer pb[2] = {0};
+    int i;
+    int y;
+    int last = _i != 0;
+
+    ck_assert_int_eq(alloc_pixels(v, W, H), 0);
+    v->need_full_paint = 0;
+    server.frame_marker_rv = 1;
+    memset(pixels, 0, sizeof(pixels));
+    for (i = 0; i <= last; ++i)
+    {
+        planes[i].type = SPA_DATA_MemPtr;
+        planes[i].data = pixels[i];
+        planes[i].maxsize = sizeof(pixels[i]);
+        planes[i].chunk = &chunk;
+        buf[i].n_metas = buf[i].n_datas = 1;
+        buf[i].metas = &meta;
+        buf[i].datas = &planes[i];
+        pb[i].buffer = &buf[i];
+    }
+    for (y = 0; y < H; ++y)
+    {
+        if (_i == 0)
+        {
+            memset(pixels[0][y], 1, 64 * 4);
+        }
+        memset(pixels[0][y] + 128 * 4, 2, ((_i == 2 ? 256 : W) - 128) * 4);
+        memcpy(pixels[1][y], pixels[0][y], STRIDE);
+        if (last)
+        {
+            int left = _i == 2 ? 192 : 128;
+
+            memset(pixels[1][y] + left * 4, 3, (W - left) * 4);
+        }
+    }
+    pending = &pb[0];
+    pending_next = last ? &pb[1] : NULL;
+    on_process(&c);
+    ck_assert_ptr_null(pending);
+    ck_assert_ptr_null(pending_next);
+    ck_assert_ptr_null(in_flight);
+    ck_assert_int_eq(server.paints, last ? 1 : 2);
+    ck_assert_int_eq(server.last_paint_x, 128);
+    ck_assert_int_eq(server.last_paint_y, 0);
+    ck_assert_int_eq(server.last_paint_cx, W - 128);
+    ck_assert_int_eq(server.last_paint_cy, H);
+    for (y = 0; y < H; ++y)
+    {
+        ck_assert_int_eq(memcmp(v->pixels + y * W * 4, pixels[last][y], W * 4), 0);
+    }
+    /* A new callback starts with an empty map. */
+    pending = &pb[last];
+    on_process(&c);
+    ck_assert_int_eq(server.paints, last ? 1 : 2);
+    discard_picture(&c);
+    mock_module_destroy(v);
+}
+END_TEST
+
+/* Queue complete pictures with empty damage hints. All pixels are
+ * owned by the caller and checked after on_process() releases them. */
+static void
+process_pictures(struct wlup_pwc *c, uint8_t *first, uint8_t *second)
+{
+    struct spa_chunk chunk =
+    {
+        .size = c->width * c->height * 4,
+        .stride = c->width * 4
+    };
+    struct spa_meta_region region = {0};
+    struct spa_meta meta = {SPA_META_VideoDamage, sizeof(region), &region};
+    struct spa_data planes[2] = {0};
+    struct spa_buffer buf[2] = {0};
+    struct pw_buffer pb[2] = {0};
+    int i;
+
+    for (i = 0; i < (second == NULL ? 1 : 2); ++i)
+    {
+        planes[i].type = SPA_DATA_MemPtr;
+        planes[i].data = i == 0 ? first : second;
+        planes[i].maxsize = chunk.size;
+        planes[i].chunk = &chunk;
+        buf[i].n_metas = buf[i].n_datas = 1;
+        buf[i].metas = &meta;
+        buf[i].datas = &planes[i];
+        pb[i].buffer = &buf[i];
+    }
+    pending = &pb[0];
+    pending_next = second == NULL ? NULL : &pb[1];
+    on_process(c);
+    ck_assert_ptr_null(pending);
+    ck_assert_ptr_null(pending_next);
+    ck_assert_ptr_null(in_flight);
+    ck_assert_int_eq(memcmp(c->v->pixels, second == NULL ? first : second,
+                            chunk.size), 0);
+}
+
+START_TEST(test_gfx_stacked_runs_4k)
+{
+    enum { W = 3840, H = 2160 };
+    const short expected[] = {64, 0, 64, H, W - 128, 0, 128, H};
+    struct wlup *v = mock_module_create(W, H);
+    struct wlup_pwc c = {.v = v, .who = "test", .width = W, .height = H};
+    uint8_t *pixels = g_malloc(W * H * 4, 1);
+    int y;
+
+    ck_assert_ptr_nonnull(pixels);
+    ck_assert_int_eq(alloc_pixels(v, W, H), 0);
+    v->need_full_paint = 0;
+    v->gfx_h264 = 1;
+    for (y = 0; y < H; ++y)
+    {
+        memset(pixels + (y * W + 64) * 4, 1, 64 * 4);
+        memset(pixels + (y * W + W - 128) * 4, 2, 128 * 4);
+    }
+    process_pictures(&c, pixels, NULL);
+    ck_assert_int_eq(server.paints, 0);
+    ck_assert_int_eq(v->gfx_damage_overflow, 0);
+    ck_assert_int_eq(v->gfx_num_damage, 2);
+    ck_assert_int_eq(memcmp(v->gfx_damage, expected, sizeof(expected)), 0);
+    g_free(pixels);
+    discard_picture(&c);
+    mock_module_destroy(v);
+}
+END_TEST
+
+START_TEST(test_full_paint_on_run_overflow)
+{
+    enum { W = 27 * 64, H = 11 * 64, BYTES = W * H * 4 };
+    struct wlup *v = mock_module_create(W, H);
+    struct wlup_pwc c = {.v = v, .who = "test", .width = W, .height = H};
+    uint8_t *first = g_malloc(BYTES, 1);
+    uint8_t *second = g_malloc(BYTES, 0);
+    int i;
+
+    ck_assert_ptr_nonnull(first);
+    ck_assert_ptr_nonnull(second);
+    ck_assert_int_eq(alloc_pixels(v, W, H), 0);
+    v->need_full_paint = 0;
+    server.frame_marker_rv = 1;
+
+    /* 13 x 5 isolated tiles, with a clean margin on all four sides.
+     * The final buffer adds tile 65 and replaces the first pixel. */
+    for (i = 0; i < 64; ++i)
+    {
+        int x = (1 + 2 * (i % 13)) * 64;
+        int y = (1 + 2 * (i / 13)) * 64;
+
+        first[(y * W + x) * 4] = i + 1;
+    }
+    memcpy(second, first, BYTES);
+    second[(64 * W + 64) * 4] = 127;
+    second[((9 * 64 + 63) * W + 25 * 64 + 63) * 4] = 65;
+    process_pictures(&c, first, second);
+    ck_assert_int_eq(server.paints, 1);
+    ck_assert_int_eq(server.last_paint_x, 0);
+    ck_assert_int_eq(server.last_paint_y, 0);
+    ck_assert_int_eq(server.last_paint_cx, W);
+    ck_assert_int_eq(server.last_paint_cy, H);
+    ck_assert_int_eq(v->need_full_paint, 0);
+    g_free(second);
+    g_free(first);
+    discard_picture(&c);
+    mock_module_destroy(v);
+}
+END_TEST
+START_TEST(test_run_limit)
+{
+    struct damage_map map = {0};
+    short rects[WLUP_MAX_DAMAGE * 4];
+    int n = 0;
+    int i;
+
+    /* 64 columns, including the last tile. All can still grow down. */
+    memset(map.rows, 0xaa, sizeof(map.rows));
+    ck_assert_int_eq(collect_damage(&map, 8192, 8192, rects, &n), 0);
+    ck_assert_int_eq(n, 64);
+    for (i = 0; i < n; ++i)
+    {
+        ck_assert_int_eq(rects[i * 4], (2 * i + 1) * 64);
+        ck_assert_int_eq(rects[i * 4 + 1], 0);
+        ck_assert_int_eq(rects[i * 4 + 2], 64);
+        ck_assert_int_eq(rects[i * 4 + 3], 8192);
+    }
+
+    /* A wider run on the last row cannot extend its predecessor. */
+    n = 0;
+    map.rows[127][0] |= 1;
+    ck_assert_int_eq(collect_damage(&map, 8192, 8192, rects, &n), 1);
+    ck_assert_int_eq(n, 64);
+}
+END_TEST
+
+START_TEST(test_run_gaps)
+{
+    struct damage_map map = {0};
+    const short expected[] =
+    {
+        0, 0, 128, 64,
+        0, 64, 64, 64,
+        0, 192, 64, 1
+    };
+    short rects[WLUP_MAX_DAMAGE * 4];
+    int n = 0;
+
+    /* Neither the inside of the L nor the blank row may be painted. */
+    map.rows[0][0] = 3;
+    map.rows[1][0] = 1;
+    map.rows[3][0] = 1;
+    ck_assert_int_eq(collect_damage(&map, 128, 193, rects, &n), 0);
+    ck_assert_int_eq(n, 3);
+    ck_assert_int_eq(memcmp(rects, expected, sizeof(expected)), 0);
+}
+END_TEST
 /******************************************************************************/
 Suite *
 make_suite_wlup_pipewire(void)
@@ -267,6 +498,11 @@ make_suite_wlup_pipewire(void)
 
     tcase_add_loop_test(tc, test_cursor_only_buffer, 0, 4);
     tcase_add_test(tc, test_wait_for_first_picture);
+    tcase_add_loop_test(tc, test_stacked_runs, 0, 3);
+    tcase_add_test(tc, test_gfx_stacked_runs_4k);
+    tcase_add_test(tc, test_full_paint_on_run_overflow);
+    tcase_add_test(tc, test_run_limit);
+    tcase_add_test(tc, test_run_gaps);
     suite_add_tcase(s, tc);
     return s;
 }
